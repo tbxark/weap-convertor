@@ -1,0 +1,36 @@
+{
+  "name": "@weapp-convertor/cli",
+  "version": "2.0.0-alpha.0",
+  "type": "module",
+  "bin": {
+    "weapp-convertor": "./dist/bin.js",
+    "weapp-convert": "./dist/bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "dev": "node ./dist/bin.js serve",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@weapp-convertor/compiler": "workspace:*",
+    "@weapp-convertor/core": "workspace:*",
+    "@weapp-convertor/node": "workspace:*",
+    "commander": "15.1.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

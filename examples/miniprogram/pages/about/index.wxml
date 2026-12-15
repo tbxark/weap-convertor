@@ -1,0 +1,5 @@
+<view class="about">
+  <text class="title">About</text>
+  <input value="{{note}}" placeholder="Enter note" bindinput="onInput" />
+  <switch checked="{{enabled}}" bindchange="onToggle" />
+</view>

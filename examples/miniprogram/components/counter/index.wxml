@@ -1,0 +1,4 @@
+<view class="container">
+  <text class="title">{{title}}: {{count}}</text>
+  <button class="button" bindtap="increment">+1</button>
+</view>

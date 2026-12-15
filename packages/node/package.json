@@ -1,0 +1,31 @@
+{
+  "name": "@weapp-convertor/node",
+  "version": "2.0.0-alpha.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@weapp-convertor/compiler": "workspace:*",
+    "@weapp-convertor/core": "workspace:*",
+    "chokidar": "6.0.1",
+    "tinyglobby": "0.2.17",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "pages": ["pages/home/index", "pages/about/index", "pages/detail/index"],
+  "tabBar": {
+    "list": [
+      { "pagePath": "pages/home/index", "text": "Home" },
+      { "pagePath": "pages/about/index", "text": "About" }
+    ]
+  },
+  "window": {
+    "navigationBarTitleText": "MiniProgram Example"
+  }
+}

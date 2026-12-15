@@ -1,0 +1,10 @@
+<wxs module="fmt" src="../../wxs/format.wxs" />
+<view class="page">
+  <text class="heading">{{heading}}</text>
+  <text class="price">{{fmt.formatPrice(price)}}</text>
+  <view wx:for="{{items}}" wx:key="id" wx:if="{{item.visible}}" class="row">
+    <text>{{item.label}}</text>
+  </view>
+  <counter-box title="Visits" />
+  <button class="nav-btn" bindtap="openDetail">Open Detail</button>
+</view>

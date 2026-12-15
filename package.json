@@ -1,0 +1,39 @@
+{
+  "name": "weapp-convertor",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "author": "tbxark",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.29.0",
+      "onFail": "download"
+    }
+  },
+  "packageManager": "pnpm@12.29.0",
+  "scripts": {
+    "build:compiler": "tsc -b",
+    "build": "pnpm build:compiler && pnpm --filter @weapp-convertor/playground build",
+    "dev": "pnpm build:compiler && pnpm --parallel --filter @weapp-convertor/cli --filter @weapp-convertor/playground dev",
+    "typecheck": "tsc -b && pnpm --filter @weapp-convertor/playground typecheck && pnpm --filter @weapp-convertor/example-rn typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "node scripts/test-e2e.mjs",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "lint": "eslint .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "26.6.12",
+    "prettier": "3.10.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.76.0",
+    "vitest": "5.1.2"
+  }
+}

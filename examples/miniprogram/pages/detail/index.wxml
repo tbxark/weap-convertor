@@ -1,0 +1,4 @@
+<view class="detail">
+  <text>Status: {{status}}</text>
+  <button bindtap="refresh">Refresh</button>
+</view>

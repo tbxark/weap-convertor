@@ -1,0 +1,781 @@
+import {
+  createNodeId,
+  DiagnosticCodes,
+  hasPathTraversal,
+  IR_VERSION,
+  normalizePosixPath,
+  type CompilationContext,
+  type ComponentConfigIR,
+  type ComponentContract,
+  type ComponentIR,
+  type Dependency,
+  type EventContract,
+  type PropertyIR,
+  type ScriptIR,
+  type StyleRuleIR,
+  type SymbolInfo,
+  type TypeHints,
+  type UiNode,
+  type WxsModuleIR,
+} from '@weapp-convertor/core';
+import { analyzeScript } from '@weapp-convertor/compiler-script';
+import {
+  analyzeTemplateScope,
+  parseWxml,
+  parseWxmlExpression,
+} from '@weapp-convertor/compiler-template';
+import { compileWxsModule, getWxsDependencyTargetFile } from '@weapp-convertor/compiler-wxs';
+
+export interface LinkedComponentResult {
+  ir: ComponentIR;
+  templatesMap: Map<string, UiNode[]>;
+}
+
+async function resolveBehaviorFile(
+  fromFile: string,
+  behaviorRef: string,
+  ctx: CompilationContext,
+): Promise<string | null> {
+  if (behaviorRef.startsWith('wx://')) {
+    return behaviorRef;
+  }
+  const base = ctx.resolvePath(fromFile, behaviorRef, true);
+  if (hasPathTraversal(base)) {
+    ctx.addDiagnostic({
+      code: DiagnosticCodes.PATH_ESCAPE,
+      severity: 'error',
+      message: `Behavior import "${behaviorRef}" escapes project root`,
+      span: { file: fromFile, start: 0, end: 0 },
+      feature: 'script.behaviors',
+      blocking: true,
+    });
+    return null;
+  }
+  const candidates = /\.(js|ts)$/.test(base)
+    ? [base]
+    : [`${base}.ts`, `${base}.js`, `${base}/index.ts`, `${base}/index.js`];
+  for (const c of candidates) {
+    if (await ctx.fs.exists(c)) return c;
+  }
+  return null;
+}
+
+async function collectBehaviorScripts(
+  scriptFile: string,
+  behaviorRefs: readonly string[],
+  ctx: CompilationContext,
+  dependencies: Dependency[],
+  visiting: Set<string>,
+  visited: Map<string, ScriptIR>,
+  orderedOut: ScriptIR[],
+  builtinBehaviors: Set<string>,
+): Promise<void> {
+  for (const ref of behaviorRefs) {
+    const resolved = await resolveBehaviorFile(scriptFile, ref, ctx);
+    if (!resolved) {
+      ctx.addDiagnostic({
+        code: DiagnosticCodes.UNSUPPORTED_BEHAVIOR,
+        severity: 'warning',
+        message: `Could not resolve Behavior module "${ref}" from "${scriptFile}"`,
+        span: { file: scriptFile, start: 0, end: 0 },
+        feature: 'script.behaviors',
+        blocking: false,
+      });
+      continue;
+    }
+    if (resolved.startsWith('wx://')) {
+      builtinBehaviors.add(resolved);
+      continue;
+    }
+    if (visiting.has(resolved)) {
+      ctx.addDiagnostic({
+        code: DiagnosticCodes.CIRCULAR_DEPENDENCY,
+        severity: 'error',
+        message: `Circular Behavior dependency detected at "${resolved}"`,
+        span: { file: scriptFile, start: 0, end: 0 },
+        feature: 'script.behaviors',
+        blocking: true,
+      });
+      continue;
+    }
+    dependencies.push({ kind: 'behavior', from: scriptFile, to: resolved });
+    if (visited.has(resolved)) continue;
+
+    visiting.add(resolved);
+    const code = await ctx.fs.readText(resolved);
+    const bScript = analyzeScript(code, resolved, ctx);
+    await collectBehaviorScripts(
+      resolved,
+      bScript.behaviors,
+      ctx,
+      dependencies,
+      visiting,
+      visited,
+      orderedOut,
+      builtinBehaviors,
+    );
+    visiting.delete(resolved);
+    visited.set(resolved, bScript);
+    orderedOut.push(bScript);
+  }
+}
+
+async function resolveAndMergeBehaviors(
+  script: ScriptIR,
+  scriptFile: string,
+  ctx: CompilationContext,
+  dependencies: Dependency[],
+): Promise<ScriptIR> {
+  if (script.behaviors.length === 0) return script;
+
+  const orderedBehaviors: ScriptIR[] = [];
+  const builtinBehaviors = new Set<string>();
+  await collectBehaviorScripts(
+    scriptFile,
+    script.behaviors,
+    ctx,
+    dependencies,
+    new Set([scriptFile]),
+    new Map(),
+    orderedBehaviors,
+    builtinBehaviors,
+  );
+  if (orderedBehaviors.length === 0 && builtinBehaviors.size === 0) return script;
+
+  const propMap = new Map<string, PropertyIR>();
+  if (builtinBehaviors.has('wx://form-field')) {
+    const emptyStrExpr = parseWxmlExpression(
+      '""',
+      { file: scriptFile, start: 0, end: 0 },
+      ctx,
+      new Set(),
+    );
+    propMap.set('name', {
+      id: createNodeId(scriptFile, 0, 'prop_wx_name'),
+      span: { file: scriptFile, start: 0, end: 0 },
+      name: 'name',
+      wxType: ['string'],
+      ...(emptyStrExpr ? { initializer: emptyStrExpr } : {}),
+      typeHint: 'string',
+    });
+    propMap.set('value', {
+      id: createNodeId(scriptFile, 0, 'prop_wx_value'),
+      span: { file: scriptFile, start: 0, end: 0 },
+      name: 'value',
+      wxType: ['unknown'],
+      typeHint: 'unknown',
+    });
+  }
+  for (const b of orderedBehaviors) {
+    for (const p of b.properties) propMap.set(p.name, p);
+  }
+  for (const p of script.properties) propMap.set(p.name, p);
+
+  const stateMap = new Map(orderedBehaviors.flatMap((b) => b.state.map((s) => [s.name, s])));
+  for (const s of script.state) stateMap.set(s.name, s);
+
+  const methodMap = new Map(orderedBehaviors.flatMap((b) => b.methods.map((m) => [m.name, m])));
+  for (const m of script.methods) methodMap.set(m.name, m);
+
+  // Lifetimes and observers chain in behavior order -> component
+  const lifecycle = [...orderedBehaviors.flatMap((b) => b.lifecycle), ...script.lifecycle];
+  const observers = [...orderedBehaviors.flatMap((b) => b.observers), ...script.observers].map(
+    (obs, idx) => ({ ...obs, order: idx }),
+  );
+  const apiCalls = [...orderedBehaviors.flatMap((b) => b.apiCalls), ...script.apiCalls];
+  const triggerEvents = [
+    ...orderedBehaviors.flatMap((b) => b.triggerEvents),
+    ...script.triggerEvents,
+  ];
+
+  return {
+    ...script,
+    properties: [...propMap.values()],
+    state: [...stateMap.values()],
+    methods: [...methodMap.values()],
+    lifecycle,
+    observers,
+    apiCalls,
+    triggerEvents,
+  };
+}
+
+async function resolveWxmlIncludesAndImports(
+  nodes: UiNode[],
+  currentFile: string,
+  ctx: CompilationContext,
+  templatesMap: Map<string, UiNode[]>,
+  visitedIncludes: Set<string>,
+  visitedImports: Set<string>,
+  dependencies: Dependency[],
+): Promise<UiNode[]> {
+  const out: UiNode[] = [];
+  for (const node of nodes) {
+    if (node.kind === 'include') {
+      const target = ctx.resolvePath(currentFile, node.src, true);
+      if (hasPathTraversal(target)) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.PATH_ESCAPE,
+          severity: 'error',
+          message: `<include src="${node.src}"> escapes project root`,
+          span: node.span,
+          feature: 'template.include',
+          blocking: true,
+        });
+        continue;
+      }
+      if (visitedIncludes.has(target)) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.CIRCULAR_DEPENDENCY,
+          severity: 'error',
+          message: `Circular <include> detected for "${target}"`,
+          span: node.span,
+          feature: 'template.include',
+          blocking: true,
+        });
+        continue;
+      }
+      if (!(await ctx.fs.exists(target))) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.UNRESOLVED_IMPORT,
+          severity: 'error',
+          message: `Included template not found: "${target}"`,
+          span: node.span,
+          feature: 'template.include',
+          blocking: true,
+        });
+        continue;
+      }
+      visitedIncludes.add(target);
+      dependencies.push({ kind: 'include', from: currentFile, to: target, span: node.span });
+      const incText = await ctx.fs.readText(target);
+      const parsedInc = parseWxml(incText, target, ctx);
+      const expanded = await resolveWxmlIncludesAndImports(
+        parsedInc.nodes.filter((n) => n.kind !== 'template-def' && n.kind !== 'wxs'),
+        target,
+        ctx,
+        templatesMap,
+        visitedIncludes,
+        visitedImports,
+        dependencies,
+      );
+      out.push(...expanded);
+      continue;
+    }
+
+    if (node.kind === 'import') {
+      const target = ctx.resolvePath(currentFile, node.src, true);
+      if (hasPathTraversal(target)) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.PATH_ESCAPE,
+          severity: 'error',
+          message: `<import src="${node.src}"> escapes project root`,
+          span: node.span,
+          feature: 'template.import',
+          blocking: true,
+        });
+        continue;
+      }
+      if (!visitedImports.has(target)) {
+        visitedImports.add(target);
+        if (!(await ctx.fs.exists(target))) {
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.UNRESOLVED_IMPORT,
+            severity: 'error',
+            message: `Imported template not found: "${target}"`,
+            span: node.span,
+            feature: 'template.import',
+            blocking: true,
+          });
+          continue;
+        }
+        dependencies.push({ kind: 'template', from: currentFile, to: target, span: node.span });
+        const impText = await ctx.fs.readText(target);
+        const parsedImp = parseWxml(impText, target, ctx);
+        for (const [tplName, tplBody] of parsedImp.templates.entries()) {
+          templatesMap.set(tplName, tplBody);
+        }
+      }
+      continue;
+    }
+
+    if (node.kind === 'element') {
+      const children = await resolveWxmlIncludesAndImports(
+        node.children,
+        currentFile,
+        ctx,
+        templatesMap,
+        visitedIncludes,
+        visitedImports,
+        dependencies,
+      );
+      out.push({ ...node, children });
+      continue;
+    }
+
+    if (node.kind === 'fragment') {
+      const children = await resolveWxmlIncludesAndImports(
+        node.children,
+        currentFile,
+        ctx,
+        templatesMap,
+        visitedIncludes,
+        visitedImports,
+        dependencies,
+      );
+      out.push({ ...node, children });
+      continue;
+    }
+
+    if (node.kind === 'if') {
+      const branches = [];
+      for (const b of node.branches) {
+        branches.push({
+          test: b.test,
+          body: await resolveWxmlIncludesAndImports(
+            b.body,
+            currentFile,
+            ctx,
+            templatesMap,
+            visitedIncludes,
+            visitedImports,
+            dependencies,
+          ),
+        });
+      }
+      out.push({ ...node, branches });
+      continue;
+    }
+
+    if (node.kind === 'for') {
+      const body = await resolveWxmlIncludesAndImports(
+        node.body,
+        currentFile,
+        ctx,
+        templatesMap,
+        visitedIncludes,
+        visitedImports,
+        dependencies,
+      );
+      out.push({ ...node, body });
+      continue;
+    }
+
+    out.push(node);
+  }
+  return out;
+}
+
+export async function linkComponent(opts: {
+  id: string;
+  name: string;
+  kind: ComponentIR['kind'];
+  wxmlSource: string;
+  wxmlFile: string;
+  script?: ScriptIR;
+  styles: StyleRuleIR[];
+  styleDeps: string[];
+  config: ComponentConfigIR;
+  typeHints?: TypeHints;
+  ctx: CompilationContext;
+}): Promise<LinkedComponentResult> {
+  const {
+    id,
+    name,
+    kind,
+    wxmlSource,
+    wxmlFile,
+    script,
+    styles,
+    styleDeps,
+    config,
+    typeHints,
+    ctx,
+  } = opts;
+  const normWxml = normalizePosixPath(wxmlFile);
+  const parsed = parseWxml(wxmlSource, normWxml, ctx);
+  const dependencies: Dependency[] = [];
+  const templatesMap = new Map<string, UiNode[]>(parsed.templates);
+
+  const template = await resolveWxmlIncludesAndImports(
+    parsed.nodes,
+    normWxml,
+    ctx,
+    templatesMap,
+    new Set(),
+    new Set(),
+    dependencies,
+  );
+
+  // Compile WXS modules
+  const wxsModules: WxsModuleIR[] = [];
+  const seenWxsModules = new Set<string>();
+  for (const wNode of parsed.wxsNodes) {
+    if (!wNode.module) {
+      ctx.addDiagnostic({
+        code: DiagnosticCodes.WXS_UNRESOLVED_MODULE,
+        severity: 'error',
+        message: '<wxs> tag missing required "module" attribute',
+        span: wNode.span,
+        feature: 'wxs.module',
+        blocking: true,
+      });
+      continue;
+    }
+    if (seenWxsModules.has(wNode.module)) {
+      ctx.addDiagnostic({
+        code: DiagnosticCodes.WXS_UNRESOLVED_MODULE,
+        severity: 'error',
+        message: `Duplicate <wxs> module name "${wNode.module}"`,
+        span: wNode.span,
+        feature: 'wxs.module',
+        blocking: true,
+      });
+      continue;
+    }
+    seenWxsModules.add(wNode.module);
+
+    let wxsSource = wNode.code ?? '';
+    let wxsFile = `${normWxml}__inline_${wNode.module}.wxs`;
+    if (wNode.src) {
+      const resolved = ctx.resolvePath(normWxml, wNode.src, true);
+      if (hasPathTraversal(resolved)) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.PATH_ESCAPE,
+          severity: 'error',
+          message: `<wxs src="${wNode.src}"> escapes project root`,
+          span: wNode.span,
+          feature: 'wxs.src',
+          blocking: true,
+        });
+        continue;
+      }
+      if (!(await ctx.fs.exists(resolved))) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.WXS_UNRESOLVED_MODULE,
+          severity: 'error',
+          message: `External WXS file not found: "${resolved}"`,
+          span: wNode.span,
+          feature: 'wxs.src',
+          blocking: true,
+        });
+        continue;
+      }
+      wxsFile = resolved;
+      wxsSource = await ctx.fs.readText(resolved);
+      dependencies.push({ kind: 'wxs', from: normWxml, to: resolved, span: wNode.span });
+    }
+
+    const compiledWxs = await compileWxsModule(
+      wNode.module,
+      wxsSource,
+      wxsFile,
+      `src/generated/wxs/${name}_${wNode.module}.ts`,
+      ctx,
+    );
+    wxsModules.push(compiledWxs);
+
+    const wxsQueue = [...compiledWxs.dependencies];
+    const emittedDeps = new Set<string>([wxsFile]);
+    while (wxsQueue.length > 0) {
+      const depFile = wxsQueue.shift()!;
+      if (emittedDeps.has(depFile)) continue;
+      emittedDeps.add(depFile);
+      if (!(await ctx.fs.exists(depFile))) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.WXS_UNRESOLVED_MODULE,
+          severity: 'error',
+          message: `Required WXS dependency not found: "${depFile}"`,
+          span: wNode.span,
+          feature: 'wxs.require',
+          blocking: true,
+        });
+        continue;
+      }
+      dependencies.push({ kind: 'wxs', from: wxsFile, to: depFile, span: wNode.span });
+      const depSource = await ctx.fs.readText(depFile);
+      const depMod = await compileWxsModule(
+        `__dep_${emittedDeps.size}`,
+        depSource,
+        depFile,
+        getWxsDependencyTargetFile(depFile),
+        ctx,
+        new Set([wxsFile]),
+      );
+      wxsModules.push({ ...depMod, isDependency: true });
+      for (const nested of depMod.dependencies) {
+        if (nested === wxsFile) {
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.CIRCULAR_DEPENDENCY,
+            severity: 'error',
+            message: `Circular WXS dependency detected at "${nested}"`,
+            span: wNode.span,
+            feature: 'wxs.require',
+            blocking: true,
+          });
+          continue;
+        }
+        if (!emittedDeps.has(nested)) wxsQueue.push(nested);
+      }
+    }
+  }
+
+  const scopeSummary = analyzeTemplateScope(template, new Set(wxsModules.map((w) => w.moduleName)));
+
+  // Map handler name -> inferred WxmlEvent type from template element bindings
+  const handlerEventParamTypes = new Map<string, string>();
+  const scanHandlerEvents = (nodes: readonly UiNode[]): void => {
+    for (const node of nodes) {
+      if (node.kind === 'element') {
+        const tag = node.tag.toLowerCase();
+        for (const ev of node.events) {
+          let evType = 'WxmlEvent';
+          if ((tag === 'input' || tag === 'textarea') && ev.name === 'input') {
+            evType = 'WxmlEvent<{ value: string }>';
+          } else if (tag === 'switch' && ev.name === 'change') {
+            evType = 'WxmlEvent<{ value: boolean }>';
+          }
+          const prev = handlerEventParamTypes.get(ev.handler);
+          if (!prev) {
+            handlerEventParamTypes.set(ev.handler, evType);
+          } else if (prev !== evType) {
+            handlerEventParamTypes.set(ev.handler, 'WxmlEvent');
+          }
+        }
+        scanHandlerEvents(node.children);
+      } else if (node.kind === 'fragment' || node.kind === 'unsupported') {
+        scanHandlerEvents(node.children);
+      } else if (node.kind === 'if') {
+        for (const b of node.branches) scanHandlerEvents(b.body);
+      } else if (node.kind === 'for') {
+        scanHandlerEvents(node.body);
+      }
+    }
+  };
+  scanHandlerEvents(template);
+
+  // Build symbols & contract
+  const symbols: SymbolInfo[] = [];
+  const dataFields: ComponentContract['dataFields'] = [];
+  const props: ComponentContract['props'] = [];
+  const handlers: ComponentContract['handlers'] = [];
+  const events: EventContract[] = [];
+
+  const propSet = new Set<string>();
+  const stateSet = new Set<string>();
+  const methodSet = new Set<string>();
+
+  const effectiveScript = script
+    ? await resolveAndMergeBehaviors(script, normWxml.replace(/\.wxml$/, '.js'), ctx, dependencies)
+    : undefined;
+
+  const effectiveConfig: ComponentConfigIR = {
+    ...config,
+    ...(effectiveScript?.componentOptions?.multipleSlots !== undefined
+      ? { multipleSlots: effectiveScript.componentOptions.multipleSlots }
+      : {}),
+    ...(effectiveScript?.componentOptions?.addGlobalClass !== undefined
+      ? { addGlobalClass: effectiveScript.componentOptions.addGlobalClass }
+      : {}),
+    ...(effectiveScript?.componentOptions?.styleIsolation !== undefined
+      ? { styleIsolation: effectiveScript.componentOptions.styleIsolation }
+      : {}),
+    externalClasses: [
+      ...new Set([...config.externalClasses, ...(effectiveScript?.externalClasses ?? [])]),
+    ],
+  };
+
+  if (effectiveScript) {
+    for (const p of effectiveScript.properties) {
+      propSet.add(p.name);
+      const hinted = typeHints?.props?.[p.name];
+      const finalType = hinted ?? p.typeHint ?? 'unknown';
+      const typeSource: SymbolInfo['typeSource'] = hinted
+        ? 'hint'
+        : p.wxType[0] !== 'unknown'
+          ? 'schema'
+          : 'inferred';
+      symbols.push({
+        name: p.name,
+        kind: 'prop',
+        scope: name,
+        type: finalType,
+        typeSource,
+        origin: p.span,
+      });
+      props.push({
+        name: p.name,
+        type: finalType,
+        required: false,
+        ...(p.initializer ? { defaultValue: p.initializer.raw } : {}),
+        source: typeSource,
+      });
+    }
+
+    let pureDataRegex: RegExp | undefined;
+    if (effectiveScript.componentOptions?.pureDataPattern) {
+      try {
+        pureDataRegex = new RegExp(effectiveScript.componentOptions.pureDataPattern);
+      } catch {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.UNSUPPORTED_TEMPLATE_SYNTAX,
+          severity: 'warning',
+          message: `Invalid pureDataPattern regex "${effectiveScript.componentOptions.pureDataPattern}"`,
+          span: { file: normWxml, start: 0, end: 0 },
+          feature: 'script.pureDataPattern',
+          blocking: false,
+        });
+      }
+    }
+
+    for (const s of effectiveScript.state) {
+      stateSet.add(s.name);
+      const isPureData = Boolean(pureDataRegex?.test(s.name));
+      const isUsedInView = scopeSummary.freeVariables.includes(s.name);
+      if (isPureData && isUsedInView) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.UNDECLARED_BINDING,
+          severity: 'warning',
+          message: `Pure data field "${s.name}" (matching pureDataPattern) is referenced in WXML; pure data fields are omitted from UI bindings`,
+          span: s.span,
+          feature: 'script.pureDataPattern',
+          blocking: false,
+        });
+      }
+      const hinted = typeHints?.data?.[s.name];
+      const finalType = hinted ?? s.typeHint ?? 'unknown';
+      const typeSource: SymbolInfo['typeSource'] = hinted
+        ? 'hint'
+        : s.typeHint
+          ? 'inferred'
+          : 'unresolved';
+      symbols.push({
+        name: s.name,
+        kind: 'data',
+        scope: name,
+        type: finalType,
+        typeSource,
+        origin: s.span,
+      });
+      if (!isPureData) {
+        dataFields.push({
+          name: s.name,
+          type: finalType,
+          required: true,
+          source: typeSource,
+        });
+      }
+    }
+
+    for (const m of effectiveScript.methods) {
+      methodSet.add(m.name);
+      const hinted = typeHints?.handlers?.[m.name];
+      const evParamType = handlerEventParamTypes.get(m.name);
+      const sig =
+        hinted ??
+        (m.paramNames.length === 0
+          ? '() => void'
+          : `(${m.paramNames
+              .map((pn, idx) => `${pn}: ${idx === 0 && evParamType ? evParamType : 'unknown'}`)
+              .join(', ')}) => void`);
+      symbols.push({
+        name: m.name,
+        kind: 'method',
+        scope: name,
+        type: sig,
+        typeSource: hinted ? 'hint' : 'inferred',
+        origin: m.span,
+      });
+      handlers.push({
+        name: m.name,
+        signature: sig,
+        ...(m.paramNames.length > 0 && evParamType ? { eventParamType: evParamType } : {}),
+      });
+    }
+
+    for (const trig of effectiveScript.triggerEvents) {
+      events.push({
+        name: trig.eventName,
+        payloadType: trig.detailRaw ? 'Record<string, unknown>' : 'unknown',
+        detailType: 'Record<string, unknown>',
+        source: 'triggerEvent',
+      });
+    }
+  }
+
+  // Reconcile template free variables
+  for (const fv of scopeSummary.freeVariables) {
+    if (propSet.has(fv) || stateSet.has(fv)) continue;
+    const hinted = typeHints?.data?.[fv] ?? typeHints?.props?.[fv];
+    if (!hinted && script && ctx.options.migration !== 'view') {
+      ctx.addDiagnostic({
+        code: DiagnosticCodes.UNDECLARED_BINDING,
+        severity: 'warning',
+        message: `Template references "${fv}" which is not declared in data or properties`,
+        span: { file: normWxml, start: 0, end: 0 },
+        suggestion: `Declare "${fv}" in Component data/properties or provide typeHints`,
+        feature: 'template.binding',
+        blocking: false,
+      });
+    }
+    const inferredType = hinted ?? 'unknown';
+    const typeSource: SymbolInfo['typeSource'] = hinted ? 'hint' : 'unresolved';
+    symbols.push({
+      name: fv,
+      kind: 'external',
+      scope: name,
+      type: inferredType,
+      typeSource,
+    });
+    dataFields.push({
+      name: fv,
+      type: inferredType,
+      required: hinted !== undefined,
+      source: typeSource,
+    });
+  }
+
+  // Reconcile template event handlers
+  for (const h of scopeSummary.handlers) {
+    if (methodSet.has(h)) continue;
+    if (script && ctx.options.migration !== 'view') {
+      ctx.addDiagnostic({
+        code: DiagnosticCodes.UNBOUND_HANDLER,
+        severity: 'error',
+        message: `Template event handler "${h}" is not defined in component methods / page object`,
+        span: { file: normWxml, start: 0, end: 0 },
+        suggestion: `Define method "${h}" in ${kind === 'page' ? 'Page({...})' : 'Component({ methods: {...} })'}`,
+        feature: 'template.event.binding',
+        blocking: true,
+      });
+    }
+    const sig = typeHints?.handlers?.[h] ?? '() => void';
+    handlers.push({ name: h, signature: sig });
+  }
+
+  const ir: ComponentIR = {
+    irVersion: IR_VERSION,
+    id,
+    name,
+    kind,
+    source: normWxml,
+    template,
+    ...(effectiveScript ? { script: effectiveScript } : {}),
+    styles,
+    styleDeps,
+    wxsModules,
+    config: effectiveConfig,
+    symbols,
+    dependencies,
+    contract: {
+      dataFields,
+      props,
+      handlers,
+      events,
+      slots: scopeSummary.slots,
+      requiredAdapters: [],
+    },
+  };
+
+  return { ir, templatesMap };
+}

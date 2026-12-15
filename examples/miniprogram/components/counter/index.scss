@@ -1,0 +1,12 @@
+$primary: #1677ff;
+.container {
+  padding: 24rpx;
+  .title {
+    font-size: 32rpx;
+    font-weight: 600;
+  }
+  .button {
+    background-color: $primary;
+    border-radius: 12rpx;
+  }
+}
