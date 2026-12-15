@@ -35,8 +35,8 @@ export function selectorMatchesElement(
   ancestors: readonly ElementStyleMatchContext[],
 ): boolean {
   if (!rule.parsedSelector.supported) return false;
-  // Split selector string into compound parts separated by combinators (`>` or whitespace)
-  const raw = rule.parsedSelector.raw.trim();
+  // Normalize `:host(.foo)` -> `:host.foo` and split selector string into compound parts
+  const raw = rule.parsedSelector.raw.trim().replace(/:host\(\s*([^)]+?)\s*\)/g, ':host$1');
   const tokens = raw
     .replace(/\s*>\s*/g, ' > ')
     .trim()
@@ -66,9 +66,11 @@ export function selectorMatchesElement(
       ...(pendingCombinator ? { combinator: pendingCombinator } : {}),
     };
     pendingCombinator = 'descendant';
-    const segments = tok.match(/([.#]?[a-zA-Z0-9_-]+)/g) ?? [];
+    const segments = tok.match(/(:host|[.#]?[a-zA-Z0-9_-]+)/g) ?? [];
     for (const seg of segments) {
-      if (seg.startsWith('.')) {
+      if (seg === ':host') {
+        compound.tag = ':host';
+      } else if (seg.startsWith('.')) {
         compound.classes.push(seg.slice(1));
       } else if (seg.startsWith('#')) {
         compound.id = seg.slice(1);
@@ -159,6 +161,7 @@ export function collectComponentStyleBuckets(
   nodeStyleKeys: Map<string, string[]>;
   nodeTextStyleKeys: Map<string, string[]>;
   pageStyleBucket?: ComputedStyleBucket;
+  hostStyleBucket?: ComputedStyleBucket;
 } {
   // Respect styleIsolation (§7.2)
   const useAppRules =
@@ -209,9 +212,11 @@ export function collectComponentStyleBuckets(
     return styleKey;
   }
 
-  // Capture `page` selector for page root container & initial inherited text styles
+  // Capture `page` selector for page root container or `:host` for component host container
   let pageStyleBucket: ComputedStyleBucket | undefined;
-  let initialInheritedText: Record<string, StyleDeclarationIR> = {};
+  let hostStyleBucket: ComputedStyleBucket | undefined;
+  let initialInheritedText: Record<string, StyleDeclarationIR>;
+  const initialAncestors: ElementStyleMatchContext[] = [];
   if (isPage) {
     const pageResolved = resolveCascadeForElement({ tag: 'page', classes: [] }, [], effectiveRules);
     const pageViewDecls: Record<string, StyleDeclarationIR> = {};
@@ -229,6 +234,31 @@ export function collectComponentStyleBuckets(
         styleKey: '__page__',
         selectors: pageResolved.matchedSelectors,
         declarations: pageViewDecls,
+        hasRpx,
+      };
+    }
+  } else {
+    initialAncestors.push({ tag: ':host', classes: [] });
+    const hostResolved = resolveCascadeForElement(
+      { tag: ':host', classes: [] },
+      [],
+      componentRules,
+    );
+    const hostViewDecls: Record<string, StyleDeclarationIR> = {};
+    const hostTextDecls: Record<string, StyleDeclarationIR> = {};
+    for (const [k, d] of Object.entries(hostResolved.declarations)) {
+      if (isTextOnlyStyleProp(k)) hostTextDecls[k] = d;
+      else hostViewDecls[k] = d;
+    }
+    initialInheritedText = hostTextDecls;
+    if (Object.keys(hostViewDecls).length > 0) {
+      const hasRpx = Object.values(hostViewDecls).some(
+        (d) => d.value.kind === 'number' && d.value.unit === 'rpx',
+      );
+      hostStyleBucket = {
+        styleKey: '__host__',
+        selectors: hostResolved.matchedSelectors,
+        declarations: hostViewDecls,
         hasRpx,
       };
     }
@@ -340,7 +370,7 @@ export function collectComponentStyleBuckets(
     }
   }
 
-  walk(template, [], initialInheritedText);
+  walk(template, initialAncestors, initialInheritedText);
 
   // Also keep standalone class rules that might be referenced dynamically (e.g., class="{{active ? 'btn-active' : 'btn'}}")
   for (const rule of componentRules) {
@@ -381,5 +411,6 @@ export function collectComponentStyleBuckets(
     nodeStyleKeys,
     nodeTextStyleKeys,
     ...(pageStyleBucket ? { pageStyleBucket } : {}),
+    ...(hostStyleBucket ? { hostStyleBucket } : {}),
   };
 }

@@ -13,7 +13,7 @@ import {
 import type { RuntimeTemplateId } from '@weapp-convertor/runtime';
 import { formatTypeScript } from './format.js';
 import { BUILTIN_API_RULES } from './registry.js';
-import { toExternalClassPropName } from './types-codegen.js';
+import { hasTemplateModelBindings, toExternalClassPropName } from './types-codegen.js';
 
 const PAGE_EVENT_HOOKS = new Set(['onPullDownRefresh', 'onReachBottom', 'onPageScroll']);
 
@@ -708,6 +708,49 @@ export async function generateControllerAndIndex(opts: {
     if (pageEvents.takesProps) hookTakesProps = true;
     if (emitMountEffects(reactHooks, 'hooks')) hookTakesProps = true;
 
+    const usesModelBindings = hasTemplateModelBindings(component.template);
+    if (usesModelBindings) {
+      const branches: t.Statement[] = [];
+      for (const s of script.state) {
+        const setterName = `set${toPascalCase(s.name)}`;
+        const tsType =
+          s.typeHint === 'string'
+            ? t.tsStringKeyword()
+            : s.typeHint === 'number'
+              ? t.tsNumberKeyword()
+              : s.typeHint === 'boolean'
+                ? t.tsBooleanKeyword()
+                : s.typeHint === 'unknown[]'
+                  ? t.tsArrayType(t.tsUnknownKeyword())
+                  : t.tsNeverKeyword();
+        const valExpr = t.tsAsExpression(t.identifier('value'), tsType);
+        branches.push(
+          t.ifStatement(
+            t.binaryExpression('===', t.identifier('path'), t.stringLiteral(s.name)),
+            t.blockStatement([
+              t.expressionStatement(t.callExpression(t.identifier(setterName), [valExpr])),
+              t.returnStatement(),
+            ]),
+          ),
+        );
+      }
+      const pathParam = t.identifier('path');
+      pathParam.typeAnnotation = t.tsTypeAnnotation(t.tsStringKeyword());
+      const valParam = t.identifier('value');
+      valParam.typeAnnotation = t.tsTypeAnnotation(t.tsUnknownKeyword());
+      hookStatements.push(
+        t.variableDeclaration('const', [
+          t.variableDeclarator(
+            t.identifier('__setModelValue'),
+            t.callExpression(t.identifier('useCallback'), [
+              t.arrowFunctionExpression([pathParam, valParam], t.blockStatement(branches)),
+              t.arrayExpression([]),
+            ]),
+          ),
+        ]),
+      );
+    }
+
     // Return object
     const returnProps = [
       ...script.state.map((s) =>
@@ -716,6 +759,16 @@ export async function generateControllerAndIndex(opts: {
       ...script.methods.map((m) =>
         t.objectProperty(t.identifier(m.name), t.identifier(m.name), false, true),
       ),
+      ...(usesModelBindings
+        ? [
+            t.objectProperty(
+              t.identifier('__setModelValue'),
+              t.identifier('__setModelValue'),
+              false,
+              true,
+            ),
+          ]
+        : []),
       ...pageEvents.names.map((n) =>
         t.objectProperty(t.identifier(n), t.identifier(n), false, true),
       ),
@@ -826,6 +879,8 @@ export async function generateControllerAndIndex(opts: {
   ];
 
   const observerRegs: t.ObjectExpression[] = [];
+  const propertyObserverProps: t.ObjectProperty[] = [];
+
   for (const obs of script.observers) {
     const lowered = lowerMethodStatements(
       obs.method,
@@ -843,28 +898,78 @@ export async function generateControllerAndIndex(opts: {
       methodNames,
     );
     if (lowered.hasPropsRef) hookTakesProps = true;
-    const params = buildTypedParams(obs.method, 'lifecycle');
-    observerRegs.push(
-      t.objectExpression([
+    if (obs.method.name.startsWith('__prop_observer_') && obs.targets.length === 1) {
+      const propName = obs.targets[0]!;
+      const params = buildTypedParams(obs.method, 'lifecycle');
+      propertyObserverProps.push(
         t.objectProperty(
-          t.identifier('targets'),
-          t.arrayExpression(obs.targets.map((tgt) => t.stringLiteral(tgt))),
-        ),
-        t.objectProperty(t.identifier('wildcard'), t.booleanLiteral(obs.wildcard)),
-        t.objectProperty(
-          t.identifier('handler'),
+          t.identifier(propName),
           t.arrowFunctionExpression(params, t.blockStatement(lowered.statements)),
         ),
-      ]),
+      );
+    } else {
+      const params = buildTypedParams(obs.method, 'lifecycle');
+      observerRegs.push(
+        t.objectExpression([
+          t.objectProperty(
+            t.identifier('targets'),
+            t.arrayExpression(obs.targets.map((tgt) => t.stringLiteral(tgt))),
+          ),
+          t.objectProperty(t.identifier('wildcard'), t.booleanLiteral(obs.wildcard)),
+          t.objectProperty(
+            t.identifier('handler'),
+            t.arrowFunctionExpression(params, t.blockStatement(lowered.statements)),
+          ),
+        ]),
+      );
+    }
+  }
+
+  for (const p of script.properties) {
+    if (!p.observer) continue;
+    const targetMethod = script.methods.find((m) => m.name === p.observer);
+    if (!targetMethod) continue;
+    const lowered = lowerMethodStatements(
+      targetMethod,
+      script,
+      'store',
+      ctx,
+      pluginApiRules,
+      adapterImports,
+      usedRuntimeTemplates,
+      usedCapabilities,
+      needsWxmlEventType,
+      usesAppContext,
+      propNames,
+      stateNames,
+      methodNames,
+    );
+    if (lowered.hasPropsRef) hookTakesProps = true;
+    const params = buildTypedParams(targetMethod, 'lifecycle');
+    propertyObserverProps.push(
+      t.objectProperty(
+        t.identifier(p.name),
+        t.arrowFunctionExpression(params, t.blockStatement(lowered.statements)),
+      ),
     );
   }
 
-  const useInstanceCall = t.callExpression(t.identifier('useInstance'), [
+  const useInstanceArgs: t.Expression[] = [
     t.arrowFunctionExpression([], t.objectExpression(initFields)),
-    ...(observerRegs.length > 0
-      ? [t.arrowFunctionExpression([t.identifier('store')], t.arrayExpression(observerRegs))]
-      : []),
-  ]);
+  ];
+  if (observerRegs.length > 0 || propertyObserverProps.length > 0) {
+    useInstanceArgs.push(
+      observerRegs.length > 0
+        ? t.arrowFunctionExpression([t.identifier('store')], t.arrayExpression(observerRegs))
+        : t.identifier('undefined'),
+    );
+  }
+  if (propertyObserverProps.length > 0) {
+    useInstanceArgs.push(
+      t.arrowFunctionExpression([t.identifier('store')], t.objectExpression(propertyObserverProps)),
+    );
+  }
+  const useInstanceCall = t.callExpression(t.identifier('useInstance'), useInstanceArgs);
 
   hookStatements.push(
     t.variableDeclaration('const', [
@@ -955,6 +1060,39 @@ export async function generateControllerAndIndex(opts: {
   if (pageEvents.takesProps) hookTakesProps = true;
   if (emitMountEffects(reactHooks, 'store')) hookTakesProps = true;
 
+  const usesModelBindings = hasTemplateModelBindings(component.template);
+  if (usesModelBindings) {
+    const pathParam = t.identifier('path');
+    pathParam.typeAnnotation = t.tsTypeAnnotation(t.tsStringKeyword());
+    const valParam = t.identifier('value');
+    valParam.typeAnnotation = t.tsTypeAnnotation(t.tsUnknownKeyword());
+    hookStatements.push(
+      t.variableDeclaration('const', [
+        t.variableDeclarator(
+          t.identifier('__setModelValue'),
+          t.callExpression(t.identifier('useCallback'), [
+            t.arrowFunctionExpression(
+              [pathParam, valParam],
+              t.blockStatement([
+                t.expressionStatement(
+                  t.callExpression(
+                    t.memberExpression(t.identifier('store'), t.identifier('patch')),
+                    [
+                      t.objectExpression([
+                        t.objectProperty(t.identifier('path'), t.identifier('value'), true),
+                      ]),
+                    ],
+                  ),
+                ),
+              ]),
+            ),
+            t.arrayExpression([t.identifier('store')]),
+          ]),
+        ),
+      ]),
+    );
+  }
+
   hookStatements.push(
     t.returnStatement(
       t.objectExpression([
@@ -962,6 +1100,16 @@ export async function generateControllerAndIndex(opts: {
         ...script.methods.map((m) =>
           t.objectProperty(t.identifier(m.name), t.identifier(m.name), false, true),
         ),
+        ...(usesModelBindings
+          ? [
+              t.objectProperty(
+                t.identifier('__setModelValue'),
+                t.identifier('__setModelValue'),
+                false,
+                true,
+              ),
+            ]
+          : []),
         ...pageEvents.names.map((n) =>
           t.objectProperty(t.identifier(n), t.identifier(n), false, true),
         ),
@@ -1113,10 +1261,12 @@ async function generateContainerIndex(opts: {
 
   const lines: string[] = [...imports, '', `export default function ${pascal}(${paramSig}) {`];
 
+  const usesModelBindings = hasTemplateModelBindings(component.template);
   if (stateMode === 'hooks') {
     const destruct = [
       ...visibleHooksState.map((s) => s.name),
       ...script.methods.map((m) => m.name),
+      ...(usesModelBindings ? ['__setModelValue'] : []),
     ];
     if (destruct.length > 0) {
       lines.push(`  const { ${destruct.join(', ')} } = ${hookCall};`);
@@ -1124,7 +1274,11 @@ async function generateContainerIndex(opts: {
       lines.push(`  ${hookCall};`);
     }
   } else {
-    const destruct = ['data', ...script.methods.map((m) => m.name)];
+    const destruct = [
+      'data',
+      ...script.methods.map((m) => m.name),
+      ...(usesModelBindings ? ['__setModelValue'] : []),
+    ];
     lines.push(`  const { ${destruct.join(', ')} } = ${hookCall};`);
   }
 
@@ -1156,7 +1310,7 @@ async function generateContainerIndex(opts: {
         ].join(', ')} }`
       : 'data';
 
-  const handlersExpr = `{ ${script.methods.map((m) => m.name).join(', ')} }`;
+  const handlersExpr = `{ ${[...script.methods.map((m) => m.name), ...(usesModelBindings ? ['__setModelValue'] : [])].join(', ')} }`;
   const slotAttrs = hasSlots
     ? hookTakesProps || destructuredDefaults.length === 0
       ? ' children={props.children}'

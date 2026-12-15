@@ -4,7 +4,7 @@ import {
   type CompilerPlugin,
   type TargetBackend,
 } from '@weapp-convertor/core';
-import { compile, compileProject } from './index.js';
+import { compile, compileProject, createReactNativeTier1Plugin } from './index.js';
 
 const COUNTER_WXML = `<view class="container">
   <text class="title">{{title}}: {{count}}</text>
@@ -493,5 +493,188 @@ describe('@weapp-convertor/compiler', () => {
       res.files.find((f) => f.path.endsWith('useCarousel.ts'))?.content ?? '',
     );
     expect(hookFile).toContain('wxGetWindowInfo()');
+  });
+
+  it('supports :host styles, model:* two-way bindings, behavior shallowMerge, and property observers', async () => {
+    const fs = new MemoryVirtualFileSystem({
+      'behaviors/base.js': `module.exports = Behavior({
+        data: { settings: { theme: 'light', dense: false } },
+      });`,
+      'components/editor/index.json': JSON.stringify({ component: true }),
+      'components/editor/index.wxml': `<view class="editor">
+        <input model:value="{{ draft }}" bindinput="onDraftInput" />
+        <switch model:checked="{{ enabled }}" />
+        <view wx:for="{{ 3 }}" wx:key="*this"><text>{{item}}</text></view>
+      </view>`,
+      'components/editor/index.wxss': `:host { padding: 20rpx; background-color: #f5f5f5; }`,
+      'components/editor/index.js': `const base = require('../../behaviors/base');
+      Component({
+        behaviors: [base],
+        properties: {
+          initial: {
+            type: String,
+            value: '',
+            observer(nextVal) {
+              this.setData({ draft: nextVal });
+            },
+          },
+        },
+        data: {
+          draft: '',
+          enabled: false,
+          settings: { dense: true },
+        },
+        methods: {
+          onDraftInput() {},
+        },
+      });`,
+    });
+
+    const res = await compile(
+      {
+        componentName: 'Editor',
+        filename: 'components/editor/index.wxml',
+        wxml: await fs.readText('components/editor/index.wxml'),
+        script: {
+          path: 'components/editor/index.js',
+          content: await fs.readText('components/editor/index.js'),
+        },
+        styles: [
+          {
+            path: 'components/editor/index.wxss',
+            content: await fs.readText('components/editor/index.wxss'),
+          },
+        ],
+        json: {
+          path: 'components/editor/index.json',
+          content: await fs.readText('components/editor/index.json'),
+        },
+      },
+      { migration: 'component', mode: 'strict', fs },
+    );
+
+    expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
+    expect(res.status).toBe('success');
+
+    const view = String(res.files.find((f) => f.path.endsWith('EditorView.tsx'))?.content ?? '');
+    expect(view).toContain('styles.__host__');
+    expect(view).toContain("handlers.__setModelValue?.('draft', value)");
+    expect(view).toContain("handlers.__setModelValue?.('enabled', value)");
+    expect(view).toContain('toWxmlEntries(3)');
+
+    const hook = String(res.files.find((f) => f.path.endsWith('useEditor.ts'))?.content ?? '');
+    expect(hook).toContain('__setModelValue');
+    expect(hook).toContain("theme: 'light'");
+    expect(hook).toContain('dense: true');
+    expect(hook).toContain('initial: (nextVal: unknown)');
+  });
+
+  it('compiles Tier 0 components (progress, checkbox, radio, rich-text) and transfer APIs with zero extra deps', async () => {
+    const res = await compile(
+      {
+        componentName: 'FormWidgets',
+        filename: 'components/widgets/index.wxml',
+        wxml: `<view>
+          <progress percent="{{pct}}" show-info="true" stroke-width="8" />
+          <checkbox-group bindchange="onChecks">
+            <checkbox value="a" checked="true">Alpha</checkbox>
+            <checkbox value="b">Beta</checkbox>
+          </checkbox-group>
+          <radio-group bindchange="onRadio">
+            <radio value="r1" checked>One</radio>
+            <radio value="r2">Two</radio>
+          </radio-group>
+          <rich-text nodes="{{richNodes}}" />
+        </view>`,
+        script: {
+          path: 'components/widgets/index.js',
+          content: `Component({
+            data: { pct: 60, richNodes: [{ name: 'p', children: [{ type: 'text', text: 'Hi' }] }] },
+            methods: {
+              onChecks(e) { console.log(e.detail.value); },
+              onRadio(e) { console.log(e.detail.value); },
+              upload() {
+                wx.uploadFile({ url: 'https://example.com/up', filePath: '/tmp/a.png', name: 'file' });
+              },
+              download() {
+                wx.downloadFile({ url: 'https://example.com/down' });
+              },
+            },
+          });`,
+        },
+      },
+      { migration: 'component', mode: 'strict' },
+    );
+
+    expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
+    expect(res.status).toBe('success');
+    expect(Object.keys(res.manifest.dependencies)).toEqual([]);
+
+    const paths = res.files.map((f) => f.path);
+    expect(paths).toContain('src/generated/runtime/components/tier0.tsx');
+    expect(paths).toContain('src/generated/runtime/adapters/transfer.ts');
+
+    const view = String(
+      res.files.find((f) => f.path.endsWith('FormWidgetsView.tsx'))?.content ?? '',
+    );
+    expect(view).toContain('<WxProgress');
+    expect(view).toContain('<WxCheckboxGroup');
+    expect(view).toContain('<WxRadioGroup');
+    expect(view).toContain('<WxRichText');
+
+    const hook = String(res.files.find((f) => f.path.endsWith('useFormWidgets.ts'))?.content ?? '');
+    expect(hook).toContain('wxUploadFile(');
+    expect(hook).toContain('wxDownloadFile(');
+  });
+
+  it('injects Tier 1 dependencies and Expo permissions only when createReactNativeTier1Plugin() features are used', async () => {
+    const fs = new MemoryVirtualFileSystem({
+      'app.json': JSON.stringify({ pages: ['pages/device/index'] }),
+      'pages/device/index.json': JSON.stringify({}),
+      'pages/device/index.wxml': `<view>
+        <slider min="0" max="100" value="{{val}}" bindchange="onSlide" />
+        <picker range="{{opts}}" value="{{idx}}" bindchange="onPick" />
+      </view>`,
+      'pages/device/index.js': `Page({
+        data: { val: 20, idx: 0, opts: ['A', 'B'] },
+        onSlide(e) { this.setData({ val: e.detail.value }); },
+        onPick(e) { this.setData({ idx: e.detail.value }); },
+        locate() { wx.getLocation({ type: 'wgs84' }); },
+        saveSync() { wx.setStorageSync('k', 'v'); },
+      });`,
+    });
+
+    const res = await compileProject(
+      { root: 'tier1-app', fs },
+      {
+        mode: 'strict',
+        profile: 'expo',
+        plugins: [createReactNativeTier1Plugin()],
+      },
+    );
+
+    expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
+    expect(res.status).toBe('success');
+    expect(res.manifest.dependencies).toMatchObject({
+      '@react-native-community/slider': '^4.5.0',
+      '@react-native-picker/picker': '^2.11.0',
+      'expo-location': '~18.0.0',
+      'react-native-mmkv': '^3.2.0',
+    });
+    // Unused Tier 1 packages (like expo-clipboard, expo-image-picker, netinfo) must NOT be injected
+    expect(res.manifest.dependencies['expo-clipboard']).toBeUndefined();
+    expect(res.manifest.dependencies['expo-image-picker']).toBeUndefined();
+    expect(res.manifest.dependencies['@react-native-community/netinfo']).toBeUndefined();
+
+    const appJsonFile = res.files.find((f) => f.path === 'app.json');
+    const expoJson = JSON.parse(String(appJsonFile?.content ?? '{}')) as {
+      expo: {
+        ios?: { infoPlist?: Record<string, string> };
+        android?: { permissions?: string[] };
+      };
+    };
+    expect(expoJson.expo.ios?.infoPlist?.NSLocationWhenInUseUsageDescription).toBeDefined();
+    expect(expoJson.expo.ios?.infoPlist?.NSCameraUsageDescription).toBeUndefined();
+    expect(expoJson.expo.android?.permissions).toContain('android.permission.ACCESS_FINE_LOCATION');
   });
 });

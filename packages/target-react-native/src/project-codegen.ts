@@ -14,13 +14,24 @@ export interface ProjectScaffoldInput {
   appScript?: ScriptIR;
   components?: ComponentIR[];
   extraDependencies: Record<string, string>;
+  extraPermissions?: {
+    ios?: Record<string, string>;
+    android?: string[];
+  };
   options: CompileOptions;
 }
 
 export async function generateProjectScaffold(
   input: ProjectScaffoldInput,
 ): Promise<GeneratedFile[]> {
-  const { projectName, appConfig, components = [], extraDependencies, options } = input;
+  const {
+    projectName,
+    appConfig,
+    components = [],
+    extraDependencies,
+    extraPermissions,
+    options,
+  } = input;
   const files: GeneratedFile[] = [];
 
   if (options.profile !== 'integration') {
@@ -69,6 +80,14 @@ export async function generateProjectScaffold(
     });
 
     if (options.profile === 'expo') {
+      const iosInfoPlist =
+        extraPermissions?.ios && Object.keys(extraPermissions.ios).length > 0
+          ? extraPermissions.ios
+          : undefined;
+      const androidPerms =
+        extraPermissions?.android && extraPermissions.android.length > 0
+          ? extraPermissions.android
+          : undefined;
       files.push({
         path: 'app.json',
         kind: 'config',
@@ -79,6 +98,8 @@ export async function generateProjectScaffold(
             version: '1.0.0',
             orientation: 'portrait',
             platforms: ['ios', 'android'],
+            ...(iosInfoPlist ? { ios: { infoPlist: iosInfoPlist } } : {}),
+            ...(androidPerms ? { android: { permissions: androidPerms } } : {}),
           },
         }),
       });

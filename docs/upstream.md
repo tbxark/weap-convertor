@@ -47,3 +47,10 @@ Evaluated `@vue/compiler-core` (`3.5.47`, `baseParse`) against official WXML gra
 - **Interpolation tokenization conflict**: Vue's tokenizer locates interpolation closing delimiters using `indexOf('}}')` instead of string/brace awareness, which corrupts valid WXML expressions containing `"}}"` inside string literals (`{{ { x: 1, y: "}}" } }}`, `{{ a < b ? "yes" : "}}no" }}`).
 - **Unquoted expression attribute splitting**: Vue treats `hidden={{ isHidden }}` as multiple attributes (`hidden="{"` + boolean `isHidden` + `}}`) rather than a single unquoted binding.
 - **Selected approach**: Keep `htmlparser2` (`domhandler` UTF-16 `startIndex`/`endIndex`) paired with a custom quote/brace-aware interpolation tokenizer & opening-tag attribute rescan (`packages/compiler-template/src/parser.ts` & `expression.ts`) plus `@babel/parser` expression AST allowlist validation.
+
+## Official `wechat-miniprogram/glass-easel` Alignment (`refs/glass-easel`)
+
+- **`glass-easel/src/data_path.ts`**: Escaped path segments (`\.`, `\[`, `\]`, `\\`) supported in `parseDataPath` (`packages/runtime/src/templates.ts`).
+- **`glass-easel/src/data_proxy.ts`**: Behavior `data` recursive plain-object `shallowMerge` (`packages/compiler/src/linker.ts`), and distinct `observers` vs `propertyObservers(newValue, oldValue)` execution on `updateProps` (`packages/runtime/src/templates.ts`, `packages/target-react-native/src/controller-codegen.ts`).
+- **`glass-easel/src/tmpl/range_list_diff.ts`**: Non-array `wx:for` (`number` / `string` / `object`) handling via `toWxmlEntries` (`packages/runtime/src/templates.ts`, `packages/target-react-native/src/view-codegen.ts`).
+- **`glass-easel-stylesheet-compiler/src/lib.rs` & `glass-easel-template-compiler/src/group.rs`**: `:host` component root style capture (`packages/compiler-style/src/cascade.ts`), non-transitive file-scoped `<import>` resolution (`packages/compiler/src/linker.ts`), and `model:*` two-way binding lowering (`packages/target-react-native/src/view-codegen.ts`).

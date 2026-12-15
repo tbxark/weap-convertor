@@ -4,7 +4,7 @@ import { resolveProjectPath } from './path.js';
 import { SymbolAllocator } from './symbols.js';
 import { MemoryVirtualFileSystem } from './vfs.js';
 
-export const COMPILER_VERSION = '2.0.0-alpha.0';
+export const COMPILER_VERSION = '0.0.1';
 export const UPSTREAM_REF = 'nervjs/taro@c2f66b7678ab8bfe46c00fda70626fc8ae75aadc';
 
 export interface CompilationContext {

@@ -53,6 +53,8 @@ function parseSingleSelector(
             supported = false;
             unsupportedReason = `Unsupported combinator "${node.value}"`;
           }
+        } else if (node.type === 'pseudo' && node.value === ':host') {
+          tags.push(':host');
         } else if (
           node.type === 'pseudo' ||
           node.type === 'attribute' ||

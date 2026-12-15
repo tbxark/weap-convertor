@@ -158,6 +158,7 @@ export interface ComponentRule {
   tag: string;
   rnComponent: string;
   importFrom?: string;
+  dependencies?: Record<string, string>;
   propMap?: Record<string, string>;
   eventMap?: Record<string, string>;
   defaultProps?: Record<string, string | boolean | number>;
@@ -176,6 +177,10 @@ export interface ApiRule {
   support: 'native' | 'adapter' | 'manual' | 'unsupported';
   capabilities: string[];
   dependencies: Record<string, string>;
+  permissions?: {
+    ios?: Record<string, string>;
+    android?: string[];
+  };
   adapterTemplate?: string;
   helperCall?: string;
   note?: string;
@@ -224,6 +229,10 @@ export interface TargetApiCapability {
   support: string;
   count: number;
   dependencies: Record<string, string>;
+  permissions?: {
+    ios?: Record<string, string>;
+    android?: string[];
+  };
 }
 
 export interface TargetEmitResult {

@@ -50,7 +50,10 @@ function loadRuntimeModules() {
         wildcard: boolean;
         handler: (...args: unknown[]) => void;
       }>,
-      options?: { maxTransactions?: number },
+      options?: {
+        maxTransactions?: number;
+        propertyObservers?: Record<string, (newVal: unknown, oldVal: unknown) => void>;
+      },
     ) => {
       getSnapshot: () => { revision: number; data: S };
       subscribe: (l: () => void) => () => void;
@@ -65,6 +68,7 @@ function loadRuntimeModules() {
   const wxmlMod = compile(getRuntimeTemplate('wxml').content, {}) as {
     toWxmlText: (v: unknown) => string;
     assertArray: <T>(v: T[] | null | undefined, label?: string) => T[];
+    toWxmlEntries: (v: unknown) => Array<[unknown, string | number]>;
     createWxmlEvent: (type: string, detail: unknown, dataset: unknown, id?: string) => unknown;
   };
 
@@ -159,7 +163,7 @@ describe('@weapp-convertor/runtime templates', () => {
     expect(store.read().x).toBe(2);
   });
 
-  it('provides accurate wxml text and array guard helpers', () => {
+  it('provides accurate wxml text, array guard, and non-array entry helpers', () => {
     const { wxmlMod } = loadRuntimeModules();
     expect(wxmlMod.toWxmlText(null)).toBe('');
     expect(wxmlMod.toWxmlText(undefined)).toBe('');
@@ -167,5 +171,62 @@ describe('@weapp-convertor/runtime templates', () => {
     expect(wxmlMod.toWxmlText(false)).toBe('false');
     expect(wxmlMod.assertArray(null)).toEqual([]);
     expect(() => wxmlMod.assertArray('not-arr' as unknown as unknown[])).toThrow(/Expected array/);
+    expect(wxmlMod.toWxmlEntries(3)).toEqual([
+      [0, 0],
+      [1, 1],
+      [2, 2],
+    ]);
+    expect(wxmlMod.toWxmlEntries({ a: 10, b: 20 })).toEqual([
+      [10, 'a'],
+      [20, 'b'],
+    ]);
+    expect(wxmlMod.toWxmlEntries('hi')).toEqual([
+      ['h', 0],
+      ['i', 1],
+    ]);
+  });
+
+  it('supports escaped data paths and triggers observers + propertyObservers on updateProps', () => {
+    const { pathMod, stateMod } = loadRuntimeModules();
+    expect(pathMod.parseDataPath('cfg.a\\.b[0]')).toEqual(['cfg', 'a.b', 0]);
+
+    const propEvents: Array<[unknown, unknown]> = [];
+    const obsEvents: unknown[] = [];
+    const store = stateMod.createInstanceStore(
+      { count: 1, label: 'init', synced: 0 },
+      [
+        {
+          targets: ['count'],
+          wildcard: false,
+          handler: (v) => obsEvents.push(v),
+        },
+      ],
+      {
+        propertyObservers: {
+          count(nextVal, oldVal) {
+            propEvents.push([nextVal, oldVal]);
+            store.patch({ synced: (nextVal as number) * 10 });
+          },
+        },
+      },
+    );
+
+    let notified = 0;
+    store.subscribe(() => {
+      notified++;
+    });
+
+    // No-op updateProps does not trigger observers or listeners
+    store.updateProps({ count: 1 });
+    expect(propEvents).toEqual([]);
+    expect(obsEvents).toEqual([]);
+    expect(notified).toBe(0);
+
+    // Changed prop triggers both propertyObserver(newVal, oldVal) and observer, and flushes queued patch
+    store.updateProps({ count: 4 });
+    expect(propEvents).toEqual([[4, 1]]);
+    expect(obsEvents).toEqual([4]);
+    expect(store.read().synced).toBe(40);
+    expect(notified).toBe(1);
   });
 });

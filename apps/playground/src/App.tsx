@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CompilationManifest, Diagnostic } from '@weapp-convertor/core';
 import { PRESETS } from './presets';
+import { createZipArchive } from './zip';
 
 interface ApiGeneratedFile {
   path: string;
@@ -112,6 +113,20 @@ export function App() {
 
   const selectedOutput = result?.files.find((f) => f.path === activeOutputFile);
 
+  const exportZip = () => {
+    if (!result || result.files.length === 0) return;
+    const bytes = createZipArchive(result.files);
+    const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/zip' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${currentPreset.componentName.toLowerCase()}-rn.zip`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="layout">
       <header className="toolbar">
@@ -171,6 +186,13 @@ export function App() {
         </label>
         <button className="primary" onClick={() => void runCompile()} disabled={loading}>
           {loading ? 'Compiling...' : 'Compile'}
+        </button>
+        <button
+          onClick={exportZip}
+          disabled={!result || result.files.length === 0}
+          title="Download generated React Native files as a ZIP archive"
+        >
+          Export ZIP
         </button>
         {result && (
           <span className={`status-pill status-${result.status}`}>

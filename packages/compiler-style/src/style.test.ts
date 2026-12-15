@@ -208,4 +208,57 @@ describe('@weapp-convertor/compiler-style', () => {
       'backgroundColor',
     ]);
   });
+
+  it('captures :host and :host .child component styles into hostStyleBucket', async () => {
+    const ctx = makeCtx();
+    const span = { file: 'card.wxml', start: 0, end: 10 };
+    const templateNodes: UiNode[] = [
+      {
+        id: 'el_title',
+        span,
+        kind: 'element',
+        tag: 'text',
+        attrs: [{ name: 'class', value: { kind: 'literal', value: 'title' }, span }],
+        events: [],
+        children: [{ id: 'txt_hi', span, kind: 'text', parts: [{ kind: 'literal', value: 'Hi' }] }],
+      },
+    ];
+    const config: ComponentConfigIR = {
+      component: true,
+      usingComponents: {},
+      styleIsolation: 'isolated',
+      addGlobalClass: false,
+      externalClasses: [],
+      multipleSlots: false,
+    };
+    const styles = await parseStyleSource(
+      `:host { padding: 16rpx; background-color: #ffffff; color: #222222; }
+       :host .title { font-size: 30rpx; }`,
+      'card.wxss',
+      ctx,
+    );
+    expect(ctx.getDiagnostics()).toHaveLength(0);
+
+    const { buckets, nodeStyleKeys, hostStyleBucket } = collectComponentStyleBuckets(
+      templateNodes,
+      styles.rules,
+      [],
+      config,
+      false,
+    );
+
+    expect(hostStyleBucket).toBeDefined();
+    expect(hostStyleBucket?.styleKey).toBe('__host__');
+    expect(hostStyleBucket?.declarations['backgroundColor']?.value).toEqual({
+      kind: 'string',
+      value: '#ffffff',
+    });
+    expect(hostStyleBucket?.declarations['color']).toBeUndefined();
+
+    const titleKey = nodeStyleKeys.get('el_title')?.[0];
+    expect(titleKey).toBeDefined();
+    const titleDecls = buckets.get(titleKey!)!.declarations;
+    expect(titleDecls['color']?.value).toEqual({ kind: 'string', value: '#222222' });
+    expect(titleDecls['fontSize']?.value).toEqual({ kind: 'number', value: 30, unit: 'rpx' });
+  });
 });

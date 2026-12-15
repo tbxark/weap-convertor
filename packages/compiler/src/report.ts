@@ -11,6 +11,7 @@ import {
   type FeatureStats,
   type GeneratedFile,
   type ProjectIR,
+  type TargetApiCapability,
 } from '@weapp-convertor/core';
 
 function emptyStats(): FeatureStats {
@@ -20,7 +21,7 @@ function emptyStats(): FeatureStats {
 export function buildCoverage(
   components: readonly ComponentIR[],
   diagnostics: readonly Diagnostic[],
-  apiCaps: Map<string, { support: string; count: number; dependencies: Record<string, string> }>,
+  apiCaps: Map<string, TargetApiCapability>,
 ): FeatureCoverage {
   const coverage: FeatureCoverage = {
     template: emptyStats(),
@@ -113,7 +114,7 @@ export function buildManifestAndReports(opts: {
   diagnostics: readonly Diagnostic[];
   sourceToTarget: Record<string, string[]>;
   assets: { source: string; target: string; kind: 'local' | 'remote'; sha256?: string }[];
-  apiCaps: Map<string, { support: string; count: number; dependencies: Record<string, string> }>;
+  apiCaps: Map<string, TargetApiCapability>;
 }): { manifest: CompilationManifest; reportFiles: GeneratedFile[] } {
   const {
     inputHash,
@@ -206,7 +207,12 @@ export function buildManifestAndReports(opts: {
     isTab: r.isTab,
   }));
 
-  const permissions = Object.keys(project?.appConfig?.permission ?? {}).sort();
+  const permissionSet = new Set<string>(Object.keys(project?.appConfig?.permission ?? {}));
+  for (const [, cap] of apiCaps) {
+    for (const p of cap.permissions?.android ?? []) permissionSet.add(p);
+    for (const p of Object.keys(cap.permissions?.ios ?? {})) permissionSet.add(p);
+  }
+  const permissions = [...permissionSet].sort();
 
   const manifest: CompilationManifest = {
     schemaVersion: 2,

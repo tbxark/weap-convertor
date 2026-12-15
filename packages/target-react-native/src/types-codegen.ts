@@ -1,6 +1,22 @@
-import type { ComponentIR } from '@weapp-convertor/core';
+import type { ComponentIR, UiNode } from '@weapp-convertor/core';
 import { sanitizeIdentifier, toPascalCase } from '@weapp-convertor/core';
 import { formatTypeScript } from './format.js';
+
+export function hasTemplateModelBindings(nodes: readonly UiNode[]): boolean {
+  for (const n of nodes) {
+    if (n.kind === 'element') {
+      if (n.attrs.some((a) => a.name.startsWith('model:') && a.name.length > 6)) return true;
+      if (hasTemplateModelBindings(n.children)) return true;
+    } else if (n.kind === 'fragment' || n.kind === 'unsupported') {
+      if (hasTemplateModelBindings(n.children)) return true;
+    } else if (n.kind === 'if') {
+      if (n.branches.some((b) => hasTemplateModelBindings(b.body))) return true;
+    } else if (n.kind === 'for') {
+      if (hasTemplateModelBindings(n.body)) return true;
+    }
+  }
+  return false;
+}
 
 export function toExternalClassPropName(raw: string): string {
   const camel = raw.replace(/-([a-z0-9])/gi, (_, ch: string) => ch.toUpperCase());
@@ -58,6 +74,9 @@ export async function generateTypesFile(
   const handlerEntries: string[] = component.contract.handlers.map(
     (h) => `  ${h.name}: ${h.signature};`,
   );
+  if (hasTemplateModelBindings(component.template)) {
+    handlerEntries.push('  __setModelValue?: (path: string, value: unknown) => void;');
+  }
 
   const lines: string[] = [];
   if (hasSlots) {

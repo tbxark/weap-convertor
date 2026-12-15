@@ -41,9 +41,11 @@ export async function generateStylesFile(
   pageStyleBucket: StyleBucketInput | undefined,
   _allRules: readonly StyleRuleIR[],
   options: CompileOptions,
+  hostStyleBucket?: StyleBucketInput,
 ): Promise<string> {
   const allBuckets: StyleBucketInput[] = [
     ...(pageStyleBucket ? [pageStyleBucket] : []),
+    ...(hostStyleBucket ? [hostStyleBucket] : []),
     ...buckets.values(),
   ];
 

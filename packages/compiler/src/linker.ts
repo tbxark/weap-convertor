@@ -1,3 +1,4 @@
+import * as t from '@babel/types';
 import {
   createNodeId,
   DiagnosticCodes,
@@ -12,6 +13,7 @@ import {
   type EventContract,
   type PropertyIR,
   type ScriptIR,
+  type StateFieldIR,
   type StyleRuleIR,
   type SymbolInfo,
   type TypeHints,
@@ -171,8 +173,96 @@ async function resolveAndMergeBehaviors(
   }
   for (const p of script.properties) propMap.set(p.name, p);
 
-  const stateMap = new Map(orderedBehaviors.flatMap((b) => b.state.map((s) => [s.name, s])));
-  for (const s of script.state) stateMap.set(s.name, s);
+  function getStaticObjPropKey(prop: t.ObjectProperty): string | null {
+    if (!prop.computed && t.isIdentifier(prop.key)) return prop.key.name;
+    if (t.isStringLiteral(prop.key)) return prop.key.value;
+    return null;
+  }
+
+  /**
+   * Mirrors glass-easel `shallowMerge`: recursively merges plain object initializers
+   * across behaviors and the owning component while letting primitives/arrays override.
+   */
+  function mergeObjectExpressions(
+    base: t.ObjectExpression,
+    incoming: t.ObjectExpression,
+  ): t.ObjectExpression {
+    const mergedProps = new Map<string, t.ObjectProperty>();
+    const extraProps: (t.ObjectMethod | t.SpreadElement | t.ObjectProperty)[] = [];
+
+    for (const prop of base.properties) {
+      if (t.isObjectProperty(prop)) {
+        const key = getStaticObjPropKey(prop);
+        if (key !== null) {
+          mergedProps.set(key, t.cloneNode(prop, true));
+          continue;
+        }
+      }
+      extraProps.push(t.cloneNode(prop, true));
+    }
+
+    for (const prop of incoming.properties) {
+      if (t.isObjectProperty(prop)) {
+        const key = getStaticObjPropKey(prop);
+        if (key !== null) {
+          const existing = mergedProps.get(key);
+          if (
+            existing &&
+            t.isObjectExpression(existing.value) &&
+            t.isObjectExpression(prop.value)
+          ) {
+            mergedProps.set(
+              key,
+              t.objectProperty(
+                t.cloneNode(prop.key, true),
+                mergeObjectExpressions(existing.value, prop.value),
+                prop.computed,
+                false,
+              ),
+            );
+          } else {
+            mergedProps.set(key, t.cloneNode(prop, true));
+          }
+          continue;
+        }
+      }
+      extraProps.push(t.cloneNode(prop, true));
+    }
+
+    return t.objectExpression([...mergedProps.values(), ...extraProps]);
+  }
+
+  function mergeStateField(
+    existing: StateFieldIR | undefined,
+    incoming: StateFieldIR,
+  ): StateFieldIR {
+    if (
+      existing?.initializer &&
+      incoming.initializer &&
+      t.isObjectExpression(existing.initializer.ast) &&
+      t.isObjectExpression(incoming.initializer.ast)
+    ) {
+      const mergedAst = mergeObjectExpressions(existing.initializer.ast, incoming.initializer.ast);
+      return {
+        ...incoming,
+        initializer: {
+          ...incoming.initializer,
+          ast: mergedAst,
+        },
+      };
+    }
+    return incoming;
+  }
+
+  const stateMap = new Map<string, StateFieldIR>();
+  for (const b of orderedBehaviors) {
+    for (const s of b.state) {
+      stateMap.set(s.name, mergeStateField(stateMap.get(s.name), s));
+    }
+  }
+  for (const s of script.state) {
+    stateMap.set(s.name, mergeStateField(stateMap.get(s.name), s));
+  }
 
   const methodMap = new Map(orderedBehaviors.flatMap((b) => b.methods.map((m) => [m.name, m])));
   for (const m of script.methods) methodMap.set(m.name, m);
@@ -204,7 +294,8 @@ async function resolveWxmlIncludesAndImports(
   nodes: UiNode[],
   currentFile: string,
   ctx: CompilationContext,
-  templatesMap: Map<string, UiNode[]>,
+  localTemplates: Map<string, UiNode[]>,
+  allTemplates: Map<string, UiNode[]>,
   visitedIncludes: Set<string>,
   visitedImports: Set<string>,
   dependencies: Dependency[],
@@ -250,15 +341,21 @@ async function resolveWxmlIncludesAndImports(
       dependencies.push({ kind: 'include', from: currentFile, to: target, span: node.span });
       const incText = await ctx.fs.readText(target);
       const parsedInc = parseWxml(incText, target, ctx);
+      // Included file keeps its own file-scoped <import> visibility
+      const incTemplates = new Map<string, UiNode[]>(parsedInc.templates);
       const expanded = await resolveWxmlIncludesAndImports(
         parsedInc.nodes.filter((n) => n.kind !== 'template-def' && n.kind !== 'wxs'),
         target,
         ctx,
-        templatesMap,
+        incTemplates,
+        allTemplates,
         visitedIncludes,
-        visitedImports,
+        new Set(),
         dependencies,
       );
+      for (const [k, v] of incTemplates) {
+        if (!allTemplates.has(k)) allTemplates.set(k, v);
+      }
       out.push(...expanded);
       continue;
     }
@@ -292,8 +389,10 @@ async function resolveWxmlIncludesAndImports(
         dependencies.push({ kind: 'template', from: currentFile, to: target, span: node.span });
         const impText = await ctx.fs.readText(target);
         const parsedImp = parseWxml(impText, target, ctx);
+        // Non-transitive <import>: only templates defined directly in target are imported
         for (const [tplName, tplBody] of parsedImp.templates.entries()) {
-          templatesMap.set(tplName, tplBody);
+          localTemplates.set(tplName, tplBody);
+          allTemplates.set(tplName, tplBody);
         }
       }
       continue;
@@ -304,7 +403,8 @@ async function resolveWxmlIncludesAndImports(
         node.children,
         currentFile,
         ctx,
-        templatesMap,
+        localTemplates,
+        allTemplates,
         visitedIncludes,
         visitedImports,
         dependencies,
@@ -318,7 +418,8 @@ async function resolveWxmlIncludesAndImports(
         node.children,
         currentFile,
         ctx,
-        templatesMap,
+        localTemplates,
+        allTemplates,
         visitedIncludes,
         visitedImports,
         dependencies,
@@ -336,7 +437,8 @@ async function resolveWxmlIncludesAndImports(
             b.body,
             currentFile,
             ctx,
-            templatesMap,
+            localTemplates,
+            allTemplates,
             visitedIncludes,
             visitedImports,
             dependencies,
@@ -352,7 +454,8 @@ async function resolveWxmlIncludesAndImports(
         node.body,
         currentFile,
         ctx,
-        templatesMap,
+        localTemplates,
+        allTemplates,
         visitedIncludes,
         visitedImports,
         dependencies,
@@ -396,11 +499,13 @@ export async function linkComponent(opts: {
   const parsed = parseWxml(wxmlSource, normWxml, ctx);
   const dependencies: Dependency[] = [];
   const templatesMap = new Map<string, UiNode[]>(parsed.templates);
+  const localTemplates = new Map<string, UiNode[]>(parsed.templates);
 
   const template = await resolveWxmlIncludesAndImports(
     parsed.nodes,
     normWxml,
     ctx,
+    localTemplates,
     templatesMap,
     new Set(),
     new Set(),
@@ -520,7 +625,24 @@ export async function linkComponent(opts: {
     }
   }
 
-  const scopeSummary = analyzeTemplateScope(template, new Set(wxsModules.map((w) => w.moduleName)));
+  const wxsNameSet = new Set(wxsModules.map((w) => w.moduleName));
+  const scopeSummary = analyzeTemplateScope(template, wxsNameSet);
+  if (scopeSummary.templateCalls.length > 0) {
+    const extraHandlers = new Set(scopeSummary.handlers);
+    const extraSlots = new Set(scopeSummary.slots);
+    const extraWxs = new Set(scopeSummary.wxsUsed);
+    for (const tplName of scopeSummary.templateCalls) {
+      const tplBody = templatesMap.get(tplName);
+      if (!tplBody) continue;
+      const subScope = analyzeTemplateScope(tplBody, wxsNameSet);
+      for (const h of subScope.handlers) extraHandlers.add(h);
+      for (const s of subScope.slots) extraSlots.add(s);
+      for (const w of subScope.wxsUsed) extraWxs.add(w);
+    }
+    scopeSummary.handlers = [...extraHandlers].sort();
+    scopeSummary.slots = [...extraSlots].sort();
+    scopeSummary.wxsUsed = [...extraWxs].sort();
+  }
 
   // Map handler name -> inferred WxmlEvent type from template element bindings
   const handlerEventParamTypes = new Map<string, string>();
@@ -534,6 +656,10 @@ export async function linkComponent(opts: {
             evType = 'WxmlEvent<{ value: string }>';
           } else if (tag === 'switch' && ev.name === 'change') {
             evType = 'WxmlEvent<{ value: boolean }>';
+          } else if (tag === 'checkbox-group' && ev.name === 'change') {
+            evType = 'WxmlEvent<{ value: string[] }>';
+          } else if (tag === 'radio-group' && ev.name === 'change') {
+            evType = 'WxmlEvent<{ value: string }>';
           }
           const prev = handlerEventParamTypes.get(ev.handler);
           if (!prev) {

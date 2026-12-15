@@ -3,8 +3,16 @@ export type RuntimeTemplateId =
   | 'state'
   | 'useInstance'
   | 'wxml'
+  | 'components/tier0'
+  | 'components/tier1'
   | 'adapters/request'
+  | 'adapters/transfer'
   | 'adapters/storage'
+  | 'adapters/storage-sync'
+  | 'adapters/clipboard'
+  | 'adapters/location'
+  | 'adapters/media'
+  | 'adapters/network'
   | 'adapters/ui'
   | 'adapters/navigation'
   | 'adapters/system'
@@ -53,16 +61,23 @@ export function parseDataPath(path: string): PathSegment[] {
       continue;
     }
 
-    let end = i;
-    while (end < path.length && path[end] !== '.' && path[end] !== '[') {
-      end++;
+    let key = '';
+    while (i < path.length && path[i] !== '.' && path[i] !== '[') {
+      if (path[i] === '\\\\' && i + 1 < path.length) {
+        const next = path[i + 1]!;
+        if (next === '.' || next === '[' || next === ']' || next === '\\\\') {
+          key += next;
+          i += 2;
+          continue;
+        }
+      }
+      key += path[i]!;
+      i++;
     }
-    const key = path.slice(i, end);
     if (FORBIDDEN_SEGMENTS.has(key)) {
       throw new Error(\`Forbidden prototype segment "\${key}" in data path: "\${path}"\`);
     }
     segments.push(key);
-    i = end;
   }
 
   if (segments.length === 0) {
@@ -131,6 +146,11 @@ export interface ObserverRegistration {
   handler: (...args: unknown[]) => void;
 }
 
+export type PropertyObserverMap = Record<
+  string,
+  (newValue: unknown, oldValue: unknown) => void
+>;
+
 export interface InstanceStore<S extends object> {
   getSnapshot(): Snapshot<S>;
   subscribe(listener: () => void): () => void;
@@ -162,9 +182,10 @@ function matchesObserverTarget(target: string, changedKey: string): boolean {
 export function createInstanceStore<S extends Record<string, unknown>>(
   initialData: S,
   observers: ObserverRegistration[] = [],
-  options: { maxTransactions?: number } = {},
+  options: { maxTransactions?: number; propertyObservers?: PropertyObserverMap } = {},
 ): InstanceStore<S> {
   const maxTransactions = options.maxTransactions ?? 50;
+  const propertyObservers = options.propertyObservers ?? {};
   let logicalData: S = { ...initialData };
   let snapshot: Snapshot<S> = { revision: 0, data: logicalData };
   const listeners = new Set<() => void>();
@@ -179,7 +200,42 @@ export function createInstanceStore<S extends Record<string, unknown>>(
     }
   }
 
+  function runObservers(changedKeys: string[], prevData: S): void {
+    for (const key of changedKeys) {
+      const propObs = propertyObservers[key];
+      if (propObs) {
+        const prevVal = prevData[key];
+        const nextVal = logicalData[key];
+        if (!Object.is(prevVal, nextVal)) {
+          propObs(nextVal, prevVal);
+        }
+      }
+    }
+    for (const obs of observers) {
+      const triggered = obs.targets.some((t) =>
+        changedKeys.some((ck) => matchesObserverTarget(t, ck)),
+      );
+      if (triggered) {
+        const args = obs.targets.map((t) => (t === '**' ? logicalData : getByPath(logicalData, t)));
+        obs.handler(...args);
+      }
+    }
+  }
+
+  function flushQueuedPatches(): void {
+    let processed = 1;
+    while (queuedPatches.length > 0) {
+      if (processed >= maxTransactions) {
+        throw new Error(\`Observer/setData re-entrancy limit (\${maxTransactions}) exceeded\`);
+      }
+      const next = queuedPatches.shift()!;
+      processed++;
+      applyPatchInternal(next.patch, next.callback);
+    }
+  }
+
   function applyPatchInternal(patchObj: DataPatch, callback?: () => void): void {
+    const prevData = logicalData;
     const changedKeys = Object.keys(patchObj);
     let nextData: S = { ...logicalData };
     for (const key of changedKeys) {
@@ -193,15 +249,7 @@ export function createInstanceStore<S extends Record<string, unknown>>(
       pendingCallbacks.push({ revision: nextRevision, fn: callback });
     }
 
-    for (const obs of observers) {
-      const triggered = obs.targets.some((t) =>
-        changedKeys.some((ck) => matchesObserverTarget(t, ck)),
-      );
-      if (triggered) {
-        const args = obs.targets.map((t) => (t === '**' ? logicalData : getByPath(logicalData, t)));
-        obs.handler(...args);
-      }
-    }
+    runObservers(changedKeys, prevData);
   }
 
   return {
@@ -233,15 +281,7 @@ export function createInstanceStore<S extends Record<string, unknown>>(
       transactionDepth++;
       try {
         applyPatchInternal(patchObj, callback);
-        let processed = 1;
-        while (queuedPatches.length > 0) {
-          if (processed >= maxTransactions) {
-            throw new Error(\`Observer/setData re-entrancy limit (\${maxTransactions}) exceeded\`);
-          }
-          const next = queuedPatches.shift()!;
-          processed++;
-          applyPatchInternal(next.patch, next.callback);
-        }
+        flushQueuedPatches();
       } finally {
         transactionDepth--;
       }
@@ -250,17 +290,26 @@ export function createInstanceStore<S extends Record<string, unknown>>(
     },
     updateProps(props) {
       if (disposed) return;
-      let changed = false;
+      const prevData = logicalData;
+      const changedKeys: string[] = [];
       const next: Record<string, unknown> = { ...logicalData };
       for (const [k, v] of Object.entries(props)) {
         if (!Object.is(next[k], v)) {
           next[k] = v;
-          changed = true;
+          changedKeys.push(k);
         }
       }
-      if (changed) {
+      if (changedKeys.length > 0) {
         logicalData = next as S;
         snapshot = { revision: snapshot.revision + 1, data: logicalData };
+        transactionDepth++;
+        try {
+          runObservers(changedKeys, prevData);
+          flushQueuedPatches();
+        } finally {
+          transactionDepth--;
+        }
+        notifyListeners();
       }
     },
     markCommitted(revision) {
@@ -281,18 +330,28 @@ export function createInstanceStore<S extends Record<string, unknown>>(
 `;
 
 const USE_INSTANCE_TS = `import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
-import { createInstanceStore, type InstanceStore, type ObserverRegistration } from './state';
+import {
+  createInstanceStore,
+  type InstanceStore,
+  type ObserverRegistration,
+  type PropertyObserverMap,
+} from './state';
 
 export function useInstance<S extends Record<string, unknown>>(
   createInitialData: () => S,
   createObservers?: (store: InstanceStore<S>) => ObserverRegistration[],
+  createPropertyObservers?: (store: InstanceStore<S>) => PropertyObserverMap,
 ): { store: InstanceStore<S>; data: Readonly<S>; revision: number } {
   const storeRef = useRef<InstanceStore<S> | null>(null);
   if (storeRef.current === null) {
     const observers: ObserverRegistration[] = [];
-    const store = createInstanceStore(createInitialData(), observers);
+    const propertyObservers: PropertyObserverMap = {};
+    const store = createInstanceStore(createInitialData(), observers, { propertyObservers });
     if (createObservers) {
       observers.push(...createObservers(store));
+    }
+    if (createPropertyObservers) {
+      Object.assign(propertyObservers, createPropertyObservers(store));
     }
     storeRef.current = store;
   }
@@ -355,6 +414,634 @@ export function assertArray<T>(value: T[] | null | undefined, label = 'wx:for'):
   }
   return value;
 }
+
+export function toWxmlEntries(value: number): Array<[number, number]>;
+export function toWxmlEntries(value: string): Array<[string, number]>;
+export function toWxmlEntries<T>(value: readonly T[]): Array<[T, number]>;
+export function toWxmlEntries<T>(value: Record<string, T>): Array<[T, string]>;
+export function toWxmlEntries(value: unknown): Array<[unknown, string | number]>;
+export function toWxmlEntries(value: unknown): Array<[unknown, string | number]> {
+  if (value === null || value === undefined) return [];
+  if (Array.isArray(value)) {
+    return value.map((item, idx) => [item, idx]);
+  }
+  if (typeof value === 'number') {
+    const count = Number.isSafeInteger(value) && value >= 0 && value < 100000 ? value : 0;
+    const out: Array<[unknown, number]> = [];
+    for (let i = 0; i < count; i++) out.push([i, i]);
+    return out;
+  }
+  if (typeof value === 'string') {
+    return [...value].map((ch, idx) => [ch, idx]);
+  }
+  if (typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>).map(([k, v]) => [v, k]);
+  }
+  return [];
+}
+`;
+
+const ADAPTER_TRANSFER_TS = `export interface WxTransferProgress {
+  progress: number;
+  totalBytesSent?: number;
+  totalBytesExpectedToSend?: number;
+  totalBytesWritten?: number;
+  totalBytesExpectedToWrite?: number;
+}
+
+export interface WxTransferTask {
+  abort(): void;
+  onProgressUpdate(cb: (res: WxTransferProgress) => void): void;
+  offProgressUpdate(cb: (res: WxTransferProgress) => void): void;
+  onHeadersReceived(cb: (res: { header: Record<string, string> }) => void): void;
+  offHeadersReceived(cb: (res: { header: Record<string, string> }) => void): void;
+}
+
+export interface WxUploadFileOptions {
+  url: string;
+  filePath: string;
+  name: string;
+  header?: Record<string, string>;
+  formData?: Record<string, string>;
+  timeout?: number;
+  fileName?: string;
+  mimeType?: string;
+  success?: (res: { data: string; statusCode: number }) => void;
+  fail?: (err: { errMsg: string }) => void;
+  complete?: (res: unknown) => void;
+}
+
+export interface WxDownloadFileOptions {
+  url: string;
+  header?: Record<string, string>;
+  timeout?: number;
+  filePath?: string;
+  success?: (res: { tempFilePath: string; filePath?: string; statusCode: number }) => void;
+  fail?: (err: { errMsg: string }) => void;
+  complete?: (res: unknown) => void;
+}
+
+function createTransferTask(controller: AbortController) {
+  const progressListeners = new Set<(res: WxTransferProgress) => void>();
+  const headersListeners = new Set<(res: { header: Record<string, string> }) => void>();
+  let aborted = false;
+
+  return {
+    get isAborted() {
+      return aborted;
+    },
+    emitProgress(res: WxTransferProgress) {
+      for (const cb of progressListeners) cb(res);
+    },
+    emitHeaders(header: Record<string, string>) {
+      for (const cb of headersListeners) cb({ header });
+    },
+    task: {
+      abort() {
+        aborted = true;
+        controller.abort();
+      },
+      onProgressUpdate(cb: (res: WxTransferProgress) => void) {
+        progressListeners.add(cb);
+      },
+      offProgressUpdate(cb: (res: WxTransferProgress) => void) {
+        progressListeners.delete(cb);
+      },
+      onHeadersReceived(cb: (res: { header: Record<string, string> }) => void) {
+        headersListeners.add(cb);
+      },
+      offHeadersReceived(cb: (res: { header: Record<string, string> }) => void) {
+        headersListeners.delete(cb);
+      },
+    } satisfies WxTransferTask,
+  };
+}
+
+function collectHeaders(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    out[key] = value;
+  });
+  return out;
+}
+
+export function wxUploadFile(options: WxUploadFileOptions): WxTransferTask {
+  const controller = new AbortController();
+  const bridge = createTransferTask(controller);
+  const timer = setTimeout(() => {
+    bridge.task.abort();
+  }, options.timeout ?? 60000);
+
+  const formData = new FormData();
+  if (options.formData) {
+    for (const [k, v] of Object.entries(options.formData)) {
+      formData.append(k, String(v));
+    }
+  }
+  const filePart = {
+    uri: options.filePath,
+    name: options.fileName ?? 'file',
+    type: options.mimeType ?? 'application/octet-stream',
+  };
+  formData.append(options.name, filePart as unknown as Blob);
+
+  void (async () => {
+    let outcome: unknown;
+    let successPayload: { data: string; statusCode: number } | null = null;
+    let failPayload: { errMsg: string } | null = null;
+
+    try {
+      const response = await fetch(options.url, {
+        method: 'POST',
+        ...(options.header ? { headers: options.header } : {}),
+        body: formData,
+        signal: controller.signal,
+      });
+      bridge.emitHeaders(collectHeaders(response.headers));
+      const text = await response.text();
+      bridge.emitProgress({
+        progress: 100,
+        totalBytesSent: text.length,
+        totalBytesExpectedToSend: text.length,
+      });
+      successPayload = { data: text, statusCode: response.status };
+      outcome = successPayload;
+    } catch (err) {
+      const msg = bridge.isAborted
+        ? 'uploadFile:fail abort'
+        : \`uploadFile:fail \${err instanceof Error ? err.message : String(err)}\`;
+      failPayload = { errMsg: msg };
+      outcome = failPayload;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (successPayload) options.success?.(successPayload);
+    else if (failPayload) options.fail?.(failPayload);
+    options.complete?.(outcome);
+  })();
+
+  return bridge.task;
+}
+
+export function wxDownloadFile(options: WxDownloadFileOptions): WxTransferTask {
+  const controller = new AbortController();
+  const bridge = createTransferTask(controller);
+  const timer = setTimeout(() => {
+    bridge.task.abort();
+  }, options.timeout ?? 60000);
+
+  void (async () => {
+    let outcome: unknown;
+    let successPayload: { tempFilePath: string; filePath?: string; statusCode: number } | null = null;
+    let failPayload: { errMsg: string } | null = null;
+
+    try {
+      const response = await fetch(options.url, {
+        method: 'GET',
+        ...(options.header ? { headers: options.header } : {}),
+        signal: controller.signal,
+      });
+      bridge.emitHeaders(collectHeaders(response.headers));
+      const buffer = await response.arrayBuffer();
+      bridge.emitProgress({
+        progress: 100,
+        totalBytesWritten: buffer.byteLength,
+        totalBytesExpectedToWrite: buffer.byteLength,
+      });
+      const resolvedPath = options.filePath ?? response.url ?? options.url;
+      successPayload = {
+        tempFilePath: resolvedPath,
+        ...(options.filePath ? { filePath: options.filePath } : {}),
+        statusCode: response.status,
+      };
+      outcome = successPayload;
+    } catch (err) {
+      const msg = bridge.isAborted
+        ? 'downloadFile:fail abort'
+        : \`downloadFile:fail \${err instanceof Error ? err.message : String(err)}\`;
+      failPayload = { errMsg: msg };
+      outcome = failPayload;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (successPayload) options.success?.(successPayload);
+    else if (failPayload) options.fail?.(failPayload);
+    options.complete?.(outcome);
+  })();
+
+  return bridge.task;
+}
+`;
+
+const COMPONENTS_TIER0_TSX = `import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import {
+  Image,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type ImageStyle,
+  type StyleProp,
+  type TextStyle,
+  type ViewStyle,
+} from 'react-native';
+
+export interface WxProgressProps {
+  nativeID?: string;
+  percent?: number | string;
+  showInfo?: boolean;
+  borderRadius?: number | string;
+  fontSize?: number | string;
+  strokeWidth?: number | string;
+  activeColor?: string;
+  color?: string;
+  backgroundColor?: string;
+  style?: StyleProp<ViewStyle>;
+}
+
+export function WxProgress({
+  nativeID,
+  percent = 0,
+  showInfo = false,
+  borderRadius = 0,
+  fontSize = 16,
+  strokeWidth = 6,
+  activeColor,
+  color = '#09BB07',
+  backgroundColor = '#EBEBEB',
+  style,
+}: WxProgressProps) {
+  const numericPercent = Number(percent);
+  const clamped = Number.isFinite(numericPercent)
+    ? Math.max(0, Math.min(100, numericPercent))
+    : 0;
+  const height = Number(strokeWidth) || 6;
+  const radius = Number(borderRadius) || 0;
+  const infoSize = Number(fontSize) || 16;
+
+  return (
+    <View nativeID={nativeID} style={[tier0Styles.progressRow, style]}>
+      <View
+        style={[
+          tier0Styles.progressTrack,
+          { height, borderRadius: radius, backgroundColor },
+        ]}
+      >
+        <View
+          style={{
+            height,
+            borderRadius: radius,
+            width: \`\${clamped}%\` as \`\${number}%\`,
+            backgroundColor: activeColor ?? color,
+          }}
+        />
+      </View>
+      {showInfo ? (
+        <Text style={[tier0Styles.progressInfo, { fontSize: infoSize }]}>
+          {\`\${Math.round(clamped)}%\`}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+interface CheckboxGroupCtx {
+  register: (value: string, checked: boolean) => void;
+  toggle: (value: string, nextChecked: boolean) => void;
+}
+
+const CheckboxGroupContext = createContext<CheckboxGroupCtx | null>(null);
+
+export interface WxCheckboxGroupProps {
+  nativeID?: string;
+  onChange?: (value: string[]) => void;
+  style?: StyleProp<ViewStyle>;
+  children?: ReactNode;
+}
+
+export function WxCheckboxGroup({ nativeID, onChange, style, children }: WxCheckboxGroupProps) {
+  const valuesRef = useRef<Map<string, boolean>>(new Map());
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const register = useCallback((value: string, checked: boolean) => {
+    valuesRef.current.set(value, checked);
+  }, []);
+
+  const toggle = useCallback((value: string, nextChecked: boolean) => {
+    valuesRef.current.set(value, nextChecked);
+    const selected: string[] = [];
+    for (const [k, v] of valuesRef.current.entries()) {
+      if (v) selected.push(k);
+    }
+    onChangeRef.current?.(selected);
+  }, []);
+
+  return (
+    <CheckboxGroupContext.Provider value={{ register, toggle }}>
+      <View nativeID={nativeID} style={style}>
+        {children}
+      </View>
+    </CheckboxGroupContext.Provider>
+  );
+}
+
+export interface WxCheckboxProps {
+  nativeID?: string;
+  value?: string;
+  checked?: boolean;
+  disabled?: boolean;
+  color?: string;
+  onPress?: () => void;
+  style?: StyleProp<ViewStyle>;
+  children?: ReactNode;
+}
+
+export function WxCheckbox({
+  nativeID,
+  value = '',
+  checked = false,
+  disabled = false,
+  color = '#09BB07',
+  onPress,
+  style,
+  children,
+}: WxCheckboxProps) {
+  const group = useContext(CheckboxGroupContext);
+  const [isChecked, setIsChecked] = useState(Boolean(checked));
+
+  useEffect(() => {
+    const next = Boolean(checked);
+    setIsChecked(next);
+    group?.register(value, next);
+  }, [checked, value, group]);
+
+  const handlePress = () => {
+    if (disabled) return;
+    const next = !isChecked;
+    setIsChecked(next);
+    group?.toggle(value, next);
+    onPress?.();
+  };
+
+  return (
+    <Pressable
+      nativeID={nativeID}
+      disabled={disabled}
+      onPress={handlePress}
+      style={[tier0Styles.choiceRow, disabled ? tier0Styles.disabled : undefined, style]}
+    >
+      <View
+        style={[
+          tier0Styles.checkboxBox,
+          isChecked ? { backgroundColor: color, borderColor: color } : undefined,
+        ]}
+      >
+        {isChecked ? <Text style={tier0Styles.checkmark}>✓</Text> : null}
+      </View>
+      {typeof children === 'string' || typeof children === 'number' ? (
+        <Text>{String(children)}</Text>
+      ) : (
+        children
+      )}
+    </Pressable>
+  );
+}
+
+interface RadioGroupCtx {
+  selected: string | null;
+  select: (value: string) => void;
+}
+
+const RadioGroupContext = createContext<RadioGroupCtx | null>(null);
+
+export interface WxRadioGroupProps {
+  nativeID?: string;
+  onChange?: (value: string) => void;
+  style?: StyleProp<ViewStyle>;
+  children?: ReactNode;
+}
+
+export function WxRadioGroup({ nativeID, onChange, style, children }: WxRadioGroupProps) {
+  const [selected, setSelected] = useState<string | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const select = useCallback((value: string) => {
+    setSelected(value);
+    onChangeRef.current?.(value);
+  }, []);
+
+  return (
+    <RadioGroupContext.Provider value={{ selected, select }}>
+      <View nativeID={nativeID} style={style}>
+        {children}
+      </View>
+    </RadioGroupContext.Provider>
+  );
+}
+
+export interface WxRadioProps {
+  nativeID?: string;
+  value?: string;
+  checked?: boolean;
+  disabled?: boolean;
+  color?: string;
+  onPress?: () => void;
+  style?: StyleProp<ViewStyle>;
+  children?: ReactNode;
+}
+
+export function WxRadio({
+  nativeID,
+  value = '',
+  checked = false,
+  disabled = false,
+  color = '#09BB07',
+  onPress,
+  style,
+  children,
+}: WxRadioProps) {
+  const group = useContext(RadioGroupContext);
+  const [localChecked, setLocalChecked] = useState(Boolean(checked));
+
+  useEffect(() => {
+    if (checked) {
+      if (group) group.select(value);
+      else setLocalChecked(true);
+    }
+  }, [checked, value, group]);
+
+  const active = group ? group.selected === value : localChecked;
+
+  const handlePress = () => {
+    if (disabled) return;
+    if (group) group.select(value);
+    else setLocalChecked(true);
+    onPress?.();
+  };
+
+  return (
+    <Pressable
+      nativeID={nativeID}
+      disabled={disabled}
+      onPress={handlePress}
+      style={[tier0Styles.choiceRow, disabled ? tier0Styles.disabled : undefined, style]}
+    >
+      <View
+        style={[
+          tier0Styles.radioOuter,
+          active ? { borderColor: color } : undefined,
+        ]}
+      >
+        {active ? <View style={[tier0Styles.radioInner, { backgroundColor: color }]} /> : null}
+      </View>
+      {typeof children === 'string' || typeof children === 'number' ? (
+        <Text>{String(children)}</Text>
+      ) : (
+        children
+      )}
+    </Pressable>
+  );
+}
+
+export interface WxRichTextNode {
+  type?: string;
+  text?: string;
+  name?: string;
+  attrs?: Record<string, string>;
+  children?: WxRichTextNode[];
+}
+
+function parseSimpleRichHtml(html: string): WxRichTextNode[] {
+  const out: WxRichTextNode[] = [];
+  const stripped = html
+    .replace(/<br\\s*\\/?>/gi, '\\n')
+    .replace(/<\\/(p|div|li|h[1-6])>/gi, '\\n')
+    .replace(/<[^>]+>/g, '');
+  if (stripped) {
+    out.push({ type: 'text', text: stripped });
+  }
+  return out;
+}
+
+function renderRichNode(
+  node: WxRichTextNode,
+  key: string,
+  inheritedTextStyle?: StyleProp<TextStyle>,
+): ReactNode {
+  if (node.type === 'text') {
+    return (
+      <Text key={key} style={inheritedTextStyle}>
+        {node.text ?? ''}
+      </Text>
+    );
+  }
+
+  const tag = (node.name || 'div').toLowerCase();
+  if (tag === 'br') {
+    return <Text key={key}>{'\\n'}</Text>;
+  }
+  if (tag === 'img' && node.attrs?.src) {
+    const imgStyle: ImageStyle = { width: 120, height: 120, resizeMode: 'contain' };
+    return <Image key={key} source={{ uri: node.attrs.src }} style={imgStyle} />;
+  }
+
+  let nextTextStyle: StyleProp<TextStyle> = inheritedTextStyle;
+  if (tag === 'strong' || tag === 'b') {
+    nextTextStyle = [inheritedTextStyle, tier0Styles.richBold];
+  } else if (tag === 'em' || tag === 'i') {
+    nextTextStyle = [inheritedTextStyle, tier0Styles.richItalic];
+  } else if (tag === 'h1') {
+    nextTextStyle = [inheritedTextStyle, tier0Styles.richH1];
+  } else if (tag === 'h2') {
+    nextTextStyle = [inheritedTextStyle, tier0Styles.richH2];
+  } else if (tag === 'a') {
+    nextTextStyle = [inheritedTextStyle, tier0Styles.richLink];
+  }
+
+  const children = (node.children ?? []).map((child, idx) =>
+    renderRichNode(child, \`\${key}_\${idx}\`, nextTextStyle),
+  );
+
+  if (tag === 'span' || tag === 'strong' || tag === 'b' || tag === 'em' || tag === 'i' || tag === 'a') {
+    return (
+      <Text key={key} style={nextTextStyle}>
+        {children}
+      </Text>
+    );
+  }
+
+  return (
+    <View key={key} style={tag === 'p' ? tier0Styles.richParagraph : undefined}>
+      {children}
+    </View>
+  );
+}
+
+export interface WxRichTextProps {
+  nativeID?: string;
+  nodes?: WxRichTextNode[] | string;
+  style?: StyleProp<ViewStyle>;
+}
+
+export function WxRichText({ nativeID, nodes = [], style }: WxRichTextProps) {
+  const normalized: WxRichTextNode[] =
+    typeof nodes === 'string'
+      ? parseSimpleRichHtml(nodes)
+      : Array.isArray(nodes)
+        ? nodes
+        : [];
+  return (
+    <View nativeID={nativeID} style={style}>
+      {normalized.map((n, idx) => renderRichNode(n, \`rt_\${idx}\`))}
+    </View>
+  );
+}
+
+const tier0Styles = StyleSheet.create({
+  progressRow: { flexDirection: 'row', alignItems: 'center' },
+  progressTrack: { flex: 1, overflow: 'hidden' },
+  progressInfo: { marginLeft: 8, color: '#333333' },
+  choiceRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  disabled: { opacity: 0.5 },
+  checkboxBox: {
+    width: 20,
+    height: 20,
+    borderRadius: 4,
+    borderWidth: 1.5,
+    borderColor: '#C9C9C9',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkmark: { color: '#FFFFFF', fontSize: 13, fontWeight: '700', lineHeight: 16 },
+  radioOuter: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: '#C9C9C9',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  radioInner: { width: 10, height: 10, borderRadius: 5 },
+  richParagraph: { marginBottom: 6 },
+  richBold: { fontWeight: '700' },
+  richItalic: { fontStyle: 'italic' },
+  richH1: { fontSize: 22, fontWeight: '700' },
+  richH2: { fontSize: 18, fontWeight: '700' },
+  richLink: { color: '#1677FF', textDecorationLine: 'underline' },
+});
 `;
 
 const ADAPTER_REQUEST_TS = `export interface WxRequestOptions<T = unknown> {
@@ -562,6 +1249,338 @@ export async function wxRemoveStorage(options: {
   } finally {
     options.complete?.();
   }
+}
+`;
+
+const ADAPTER_STORAGE_SYNC_TS = `import { MMKV } from 'react-native-mmkv';
+
+const mmkv = new MMKV();
+
+export function wxGetStorageSync<T = unknown>(key: string): T | string {
+  const raw = mmkv.getString(key);
+  if (raw === undefined) return '';
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return raw;
+  }
+}
+
+export function wxSetStorageSync(key: string, data: unknown): void {
+  const serialized = typeof data === 'string' ? data : JSON.stringify(data);
+  mmkv.set(key, serialized);
+}
+
+export function wxRemoveStorageSync(key: string): void {
+  mmkv.delete(key);
+}
+`;
+
+const ADAPTER_CLIPBOARD_TS = `import * as Clipboard from 'expo-clipboard';
+
+export function wxSetClipboardData(options: {
+  data: string;
+  success?: () => void;
+  fail?: (err: { errMsg: string }) => void;
+  complete?: () => void;
+}): void {
+  void (async () => {
+    try {
+      await Clipboard.setStringAsync(String(options.data ?? ''));
+      options.success?.();
+    } catch (err) {
+      options.fail?.({ errMsg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      options.complete?.();
+    }
+  })();
+}
+
+export function wxGetClipboardData(options?: {
+  success?: (res: { data: string }) => void;
+  fail?: (err: { errMsg: string }) => void;
+  complete?: () => void;
+}): void {
+  void (async () => {
+    try {
+      const data = await Clipboard.getStringAsync();
+      options?.success?.({ data });
+    } catch (err) {
+      options?.fail?.({ errMsg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      options?.complete?.();
+    }
+  })();
+}
+`;
+
+const ADAPTER_LOCATION_TS = `import * as Location from 'expo-location';
+
+export function wxGetLocation(options?: {
+  type?: 'wgs84' | 'gcj02';
+  success?: (res: {
+    latitude: number;
+    longitude: number;
+    speed: number;
+    accuracy: number;
+    altitude: number;
+  }) => void;
+  fail?: (err: { errMsg: string }) => void;
+  complete?: () => void;
+}): void {
+  void (async () => {
+    try {
+      const perm = await Location.requestForegroundPermissionsAsync();
+      if (perm.status !== 'granted') {
+        options?.fail?.({ errMsg: 'getLocation:fail auth deny' });
+        return;
+      }
+      const pos = await Location.getCurrentPositionAsync({});
+      options?.success?.({
+        latitude: pos.coords.latitude,
+        longitude: pos.coords.longitude,
+        speed: pos.coords.speed ?? 0,
+        accuracy: pos.coords.accuracy ?? 0,
+        altitude: pos.coords.altitude ?? 0,
+      });
+    } catch (err) {
+      options?.fail?.({ errMsg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      options?.complete?.();
+    }
+  })();
+}
+`;
+
+const ADAPTER_MEDIA_TS = `import * as ImagePicker from 'expo-image-picker';
+
+export function wxChooseImage(options?: {
+  count?: number;
+  success?: (res: { tempFilePaths: string[]; tempFiles: Array<{ path: string; size: number }> }) => void;
+  fail?: (err: { errMsg: string }) => void;
+  complete?: () => void;
+}): void {
+  void (async () => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        options?.fail?.({ errMsg: 'chooseImage:fail auth deny' });
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: (options?.count ?? 1) > 1,
+        selectionLimit: options?.count ?? 1,
+      });
+      if (res.canceled) {
+        options?.fail?.({ errMsg: 'chooseImage:fail cancel' });
+        return;
+      }
+      const tempFilePaths = res.assets.map((a) => a.uri);
+      const tempFiles = res.assets.map((a) => ({ path: a.uri, size: a.fileSize ?? 0 }));
+      options?.success?.({ tempFilePaths, tempFiles });
+    } catch (err) {
+      options?.fail?.({ errMsg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      options?.complete?.();
+    }
+  })();
+}
+
+export function wxChooseMedia(options?: {
+  count?: number;
+  mediaType?: Array<'image' | 'video' | 'mix'>;
+  success?: (res: { tempFiles: Array<{ tempFilePath: string; size: number; fileType: string }> }) => void;
+  fail?: (err: { errMsg: string }) => void;
+  complete?: () => void;
+}): void {
+  void (async () => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        options?.fail?.({ errMsg: 'chooseMedia:fail auth deny' });
+        return;
+      }
+      const wantsVideo = options?.mediaType?.includes('video') || options?.mediaType?.includes('mix');
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: wantsVideo ? ['images', 'videos'] : ['images'],
+        allowsMultipleSelection: (options?.count ?? 1) > 1,
+        selectionLimit: options?.count ?? 1,
+      });
+      if (res.canceled) {
+        options?.fail?.({ errMsg: 'chooseMedia:fail cancel' });
+        return;
+      }
+      const tempFiles = res.assets.map((a) => ({
+        tempFilePath: a.uri,
+        size: a.fileSize ?? 0,
+        fileType: a.type === 'video' ? 'video' : 'image',
+      }));
+      options?.success?.({ tempFiles });
+    } catch (err) {
+      options?.fail?.({ errMsg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      options?.complete?.();
+    }
+  })();
+}
+`;
+
+const ADAPTER_NETWORK_TS = `import NetInfo from '@react-native-community/netinfo';
+
+export function wxGetNetworkType(options?: {
+  success?: (res: { networkType: string }) => void;
+  fail?: (err: { errMsg: string }) => void;
+  complete?: () => void;
+}): void {
+  void (async () => {
+    try {
+      const state = await NetInfo.fetch();
+      const networkType = !state.isConnected ? 'none' : state.type === 'wifi' ? 'wifi' : state.type;
+      options?.success?.({ networkType });
+    } catch (err) {
+      options?.fail?.({ errMsg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      options?.complete?.();
+    }
+  })();
+}
+
+export function wxOnNetworkStatusChange(
+  callback: (res: { isConnected: boolean; networkType: string }) => void,
+): () => void {
+  return NetInfo.addEventListener((state) => {
+    const isConnected = Boolean(state.isConnected);
+    const networkType = !isConnected ? 'none' : state.type === 'wifi' ? 'wifi' : state.type;
+    callback({ isConnected, networkType });
+  });
+}
+`;
+
+const COMPONENTS_TIER1_TSX = `import type { ReactNode } from 'react';
+import { View, type StyleProp, type ViewStyle } from 'react-native';
+import Slider from '@react-native-community/slider';
+import { Picker } from '@react-native-picker/picker';
+
+export interface WxSliderProps {
+  nativeID?: string;
+  min?: number | string;
+  max?: number | string;
+  step?: number | string;
+  value?: number | string;
+  disabled?: boolean;
+  activeColor?: string;
+  backgroundColor?: string;
+  onChange?: (value: number) => void;
+  onChanging?: (value: number) => void;
+  style?: StyleProp<ViewStyle>;
+}
+
+export function WxSlider({
+  nativeID,
+  min = 0,
+  max = 100,
+  step = 1,
+  value = 0,
+  disabled = false,
+  activeColor = '#1AAD19',
+  backgroundColor = '#E9E9E9',
+  onChange,
+  onChanging,
+  style,
+}: WxSliderProps) {
+  return (
+    <Slider
+      nativeID={nativeID}
+      minimumValue={Number(min) || 0}
+      maximumValue={Number(max) || 100}
+      step={Number(step) || 1}
+      value={Number(value) || 0}
+      disabled={disabled}
+      minimumTrackTintColor={activeColor}
+      maximumTrackTintColor={backgroundColor}
+      onSlidingComplete={onChange}
+      onValueChange={onChanging}
+      style={style}
+    />
+  );
+}
+
+export interface WxPickerProps {
+  nativeID?: string;
+  range?: Array<string | Record<string, unknown>>;
+  rangeKey?: string;
+  value?: number | string;
+  disabled?: boolean;
+  onChange?: (index: number) => void;
+  style?: StyleProp<ViewStyle>;
+  children?: ReactNode;
+}
+
+export function WxPicker({
+  nativeID,
+  range = [],
+  rangeKey,
+  value = 0,
+  disabled = false,
+  onChange,
+  style,
+  children,
+}: WxPickerProps) {
+  const selectedIndex = Number(value) || 0;
+  return (
+    <View style={style}>
+      {children}
+      <Picker
+        testID={nativeID}
+        enabled={!disabled}
+        selectedValue={selectedIndex}
+        onValueChange={(_itemValue: unknown, idx: number) => onChange?.(idx)}
+      >
+        {range.map((item, idx) => {
+          const label =
+            typeof item === 'string'
+              ? item
+              : rangeKey && item && typeof item === 'object'
+                ? String(item[rangeKey] ?? '')
+                : String(item ?? '');
+          return <Picker.Item key={String(idx)} label={label} value={idx} />;
+        })}
+      </Picker>
+    </View>
+  );
+}
+
+export function WxPickerView({
+  nativeID,
+  style,
+  children,
+}: {
+  nativeID?: string;
+  style?: StyleProp<ViewStyle>;
+  children?: ReactNode;
+}) {
+  return (
+    <View nativeID={nativeID} style={style}>
+      {children}
+    </View>
+  );
+}
+
+export function WxPickerViewColumn({
+  nativeID,
+  style,
+  children,
+}: {
+  nativeID?: string;
+  style?: StyleProp<ViewStyle>;
+  children?: ReactNode;
+}) {
+  return (
+    <View nativeID={nativeID} style={style}>
+      {children}
+    </View>
+  );
 }
 `;
 
@@ -946,10 +1965,31 @@ export const RUNTIME_TEMPLATES: Record<RuntimeTemplateId, RuntimeTemplate> = {
     content: WXML_TS,
     dependencies: {},
   },
+  'components/tier0': {
+    id: 'components/tier0',
+    targetPath: 'src/generated/runtime/components/tier0.tsx',
+    content: COMPONENTS_TIER0_TSX,
+    dependencies: { react: '^19.0.0' },
+  },
+  'components/tier1': {
+    id: 'components/tier1',
+    targetPath: 'src/generated/runtime/components/tier1.tsx',
+    content: COMPONENTS_TIER1_TSX,
+    dependencies: {
+      '@react-native-community/slider': '^4.5.0',
+      '@react-native-picker/picker': '^2.11.0',
+    },
+  },
   'adapters/request': {
     id: 'adapters/request',
     targetPath: 'src/generated/runtime/adapters/request.ts',
     content: ADAPTER_REQUEST_TS,
+    dependencies: {},
+  },
+  'adapters/transfer': {
+    id: 'adapters/transfer',
+    targetPath: 'src/generated/runtime/adapters/transfer.ts',
+    content: ADAPTER_TRANSFER_TS,
     dependencies: {},
   },
   'adapters/storage': {
@@ -957,6 +1997,36 @@ export const RUNTIME_TEMPLATES: Record<RuntimeTemplateId, RuntimeTemplate> = {
     targetPath: 'src/generated/runtime/adapters/storage.ts',
     content: ADAPTER_STORAGE_TS,
     dependencies: {},
+  },
+  'adapters/storage-sync': {
+    id: 'adapters/storage-sync',
+    targetPath: 'src/generated/runtime/adapters/storageSync.ts',
+    content: ADAPTER_STORAGE_SYNC_TS,
+    dependencies: { 'react-native-mmkv': '^3.2.0' },
+  },
+  'adapters/clipboard': {
+    id: 'adapters/clipboard',
+    targetPath: 'src/generated/runtime/adapters/clipboard.ts',
+    content: ADAPTER_CLIPBOARD_TS,
+    dependencies: { 'expo-clipboard': '~7.0.0' },
+  },
+  'adapters/location': {
+    id: 'adapters/location',
+    targetPath: 'src/generated/runtime/adapters/location.ts',
+    content: ADAPTER_LOCATION_TS,
+    dependencies: { 'expo-location': '~18.0.0' },
+  },
+  'adapters/media': {
+    id: 'adapters/media',
+    targetPath: 'src/generated/runtime/adapters/media.ts',
+    content: ADAPTER_MEDIA_TS,
+    dependencies: { 'expo-image-picker': '~16.0.0' },
+  },
+  'adapters/network': {
+    id: 'adapters/network',
+    targetPath: 'src/generated/runtime/adapters/network.ts',
+    content: ADAPTER_NETWORK_TS,
+    dependencies: { '@react-native-community/netinfo': '^11.4.0' },
   },
   'adapters/ui': {
     id: 'adapters/ui',

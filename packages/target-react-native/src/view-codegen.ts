@@ -16,6 +16,7 @@ import {
   type UiNode,
 } from '@weapp-convertor/core';
 import { isTextOnlyStyleProp, parseInlineStyleDeclarations } from '@weapp-convertor/compiler-style';
+import type { RuntimeTemplateId } from '@weapp-convertor/runtime';
 import { formatTypeScript } from './format.js';
 import { BUILTIN_COMPONENT_RULES, UNSUPPORTED_BUILTIN_TAGS } from './registry.js';
 import type { StyleBucketInput } from './styles-codegen.js';
@@ -310,6 +311,7 @@ export interface ViewCodegenOptions {
   nodeTextStyleKeys?: ReadonlyMap<string, string[]>;
   styleBuckets: ReadonlyMap<string, StyleBucketInput>;
   pageStyleBucket?: StyleBucketInput;
+  hostStyleBucket?: StyleBucketInput;
   templatesMap?: ReadonlyMap<string, UiNode[]>;
   customComponentRules?: ReadonlyMap<string, ComponentRule>;
   pluginComponentRules?: ReadonlyMap<string, ComponentRule>;
@@ -321,19 +323,31 @@ export interface ViewCodegenOptions {
 
 export interface ViewCodegenResult {
   code: string;
-  usedRuntimeHelpers: Set<'wxml'>;
+  usedRuntimeHelpers: Set<RuntimeTemplateId>;
   usedAssets: Set<string>;
+  usedComponentDependencies: Record<string, string>;
 }
 
 export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCodegenResult> {
-  const { component, ctx, nodeStyleKeys, nodeTextStyleKeys, styleBuckets, pageStyleBucket } = opts;
+  const {
+    component,
+    ctx,
+    nodeStyleKeys,
+    nodeTextStyleKeys,
+    styleBuckets,
+    pageStyleBucket,
+    hostStyleBucket,
+  } = opts;
   const pascal = toPascalCase(component.name);
   const wxsModules = new Set(component.wxsModules.map((w) => w.moduleName));
   const usedRnImports = new Set<string>();
   const usedReactImports = new Set<string>();
   const usedRuntimeWxmlHelpers = new Set<string>();
+  const usedRuntimeModuleImports = new Map<RuntimeTemplateId, Set<string>>();
+  const usedPackageNamedImports = new Map<string, Set<string>>();
   const usedCustomImports = new Map<string, string>();
   const usedAssets = new Set<string>();
+  const usedComponentDependencies: Record<string, string> = {};
   const externalClassSet = new Set(component.config.externalClasses);
 
   const primitiveFields = new Set<string>();
@@ -512,18 +526,50 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         nextLocals.add(node.item);
         nextLocals.add(node.index);
         const srcExpr = exprToTsAst(node.source, boundLocals, wxsModules);
+        const isNonArrayLiteral =
+          t.isNumericLiteral(node.source.ast) ||
+          t.isObjectExpression(node.source.ast) ||
+          t.isStringLiteral(node.source.ast);
+        const rootHintName = t.isIdentifier(node.source.ast) ? node.source.ast.name : null;
+        const rootHintType = rootHintName
+          ? (component.contract.dataFields.find((f) => f.name === rootHintName)?.type ??
+            component.contract.props.find((p) => p.name === rootHintName)?.type)
+          : undefined;
+        const useEntriesHelper =
+          isNonArrayLiteral ||
+          rootHintType === 'number' ||
+          rootHintType === 'string' ||
+          rootHintType === 'object' ||
+          (rootHintType !== undefined && rootHintType.startsWith('Record<'));
+
+        const bodyItems = convertNodesToJsxList(node.body, nextLocals, insideTextContext);
+        const keyExpr = buildKeyExpr(node.key, node.item, node.index);
+
+        const itemParam = t.identifier(node.item);
+        const indexParam = t.identifier(node.index);
+        if (useEntriesHelper) {
+          usedRuntimeWxmlHelpers.add('toWxmlEntries');
+          const entriesCall = t.callExpression(t.identifier('toWxmlEntries'), [srcExpr]);
+          const safeEntriesKey =
+            node.key.kind === 'index'
+              ? keyExpr
+              : t.callExpression(t.identifier('String'), [keyExpr]);
+          const entriesBodyExpr = wrapSingleOrFragment(bodyItems, safeEntriesKey);
+          const mapCb = t.arrowFunctionExpression(
+            [t.arrayPattern([itemParam, indexParam])],
+            entriesBodyExpr,
+          );
+          const mapCall = t.callExpression(t.memberExpression(entriesCall, t.identifier('map')), [
+            mapCb,
+          ]);
+          return [t.jsxExpressionContainer(mapCall)];
+        }
+        const bodyExpr = wrapSingleOrFragment(bodyItems, keyExpr);
         usedRuntimeWxmlHelpers.add('assertArray');
         const guardedSrc = t.callExpression(t.identifier('assertArray'), [
           srcExpr,
           t.stringLiteral(node.source.raw),
         ]);
-        const bodyItems = convertNodesToJsxList(node.body, nextLocals, insideTextContext);
-        const keyExpr = buildKeyExpr(node.key, node.item, node.index);
-        const bodyExpr = wrapSingleOrFragment(bodyItems, keyExpr);
-
-        const itemParam = t.identifier(node.item);
-        const indexParam = t.identifier(node.index);
-        // If index is not used in body, omit or keep cleanly
         const mapCb = t.arrowFunctionExpression([itemParam, indexParam], bodyExpr);
         const mapCall = t.callExpression(t.memberExpression(guardedSrc, t.identifier('map')), [
           mapCb,
@@ -699,10 +745,22 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     if ((tagLower === 'view' || (isStubbedBuiltin && rnTag === 'View')) && hasTap) {
       rnTag = 'Pressable';
     }
+    if (rule.dependencies) {
+      Object.assign(usedComponentDependencies, rule.dependencies);
+    }
     if (rule.importFrom === 'react-native') {
       usedRnImports.add(rnTag);
     } else if (rule.importFrom === 'react') {
       usedReactImports.add(rnTag);
+    } else if (rule.importFrom?.startsWith('__runtime__/')) {
+      const tplId = rule.importFrom.slice('__runtime__/'.length) as RuntimeTemplateId;
+      const set = usedRuntimeModuleImports.get(tplId) ?? new Set<string>();
+      set.add(rnTag);
+      usedRuntimeModuleImports.set(tplId, set);
+    } else if (rule.importFrom && !customTarget) {
+      const set = usedPackageNamedImports.get(rule.importFrom) ?? new Set<string>();
+      set.add(rnTag);
+      usedPackageNamedImports.set(rule.importFrom, set);
     }
 
     const jsxAttrs: t.JSXAttribute[] = [];
@@ -710,6 +768,11 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     const inlineStyleProps: t.ObjectProperty[] = [];
     const conditionalClassStyleExprs: t.Expression[] = [];
     const externalClassExprs: t.Expression[] = [];
+    const modelBindings: Array<{
+      rnEvent: string;
+      path: string;
+      paramType: 'string' | 'boolean' | 'unknown';
+    }> = [];
     let idExpr: t.Expression | undefined;
     let hiddenExpr: t.Expression | undefined;
     let dynamicClassAttr: AttributeIR | undefined;
@@ -813,6 +876,64 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         datasetEntries.push(
           t.objectProperty(t.identifier(key), attrValueToTsExpr(attr, boundLocals, wxsModules)),
         );
+        continue;
+      }
+      if (attr.name.startsWith('model:') && attr.name.length > 6) {
+        const modelProp = attr.name.slice('model:'.length).trim();
+        if (attr.value.kind !== 'expression') {
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.UNSUPPORTED_TEMPLATE_SYNTAX,
+            severity: 'error',
+            message: `Two-way binding "${attr.name}" requires an expression data path`,
+            span: attr.span,
+            feature: 'attr.model',
+            blocking: true,
+          });
+          continue;
+        }
+        const rawPath = attr.value.value.raw.trim();
+        const rootIdent = rawPath.split(/[.[]/, 1)[0] ?? '';
+        if (
+          !/^[a-zA-Z_$][a-zA-Z0-9_$.[\]]*$/.test(rawPath) ||
+          boundLocals.has(rootIdent) ||
+          wxsModules.has(rootIdent)
+        ) {
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.UNSUPPORTED_TEMPLATE_SYNTAX,
+            severity: 'error',
+            message: `Two-way binding "${attr.name}" must target an assignable component data path, got "${rawPath}"`,
+            span: attr.span,
+            feature: 'attr.model',
+            blocking: true,
+          });
+          continue;
+        }
+
+        const rnProp =
+          customTarget && !isStubbedBuiltin ? modelProp : (rule.propMap?.[modelProp] ?? modelProp);
+        jsxAttrs.push(
+          t.jsxAttribute(
+            t.jsxIdentifier(rnProp),
+            t.jsxExpressionContainer(attrValueToTsExpr(attr, boundLocals, wxsModules)),
+          ),
+        );
+
+        let rnEvent: string | undefined;
+        let paramType: 'string' | 'boolean' | 'unknown' = 'unknown';
+        if (customTarget && !isStubbedBuiltin) {
+          rnEvent = `onUpdate${toPascalCase(modelProp)}`;
+        } else if ((tagLower === 'input' || tagLower === 'textarea') && modelProp === 'value') {
+          rnEvent = 'onChangeText';
+          paramType = 'string';
+        } else if (tagLower === 'switch' && modelProp === 'checked') {
+          rnEvent = 'onValueChange';
+          paramType = 'boolean';
+        } else {
+          rnEvent = rule.eventMap?.change ?? rule.eventMap?.input;
+        }
+        if (rnEvent) {
+          modelBindings.push({ rnEvent, path: rawPath, paramType });
+        }
         continue;
       }
       if (
@@ -939,7 +1060,9 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
             mappedProp === 'disabled' ||
             mappedProp === 'selectable' ||
             mappedProp === 'horizontal' ||
-            mappedProp === 'value' ||
+            mappedProp === 'checked' ||
+            mappedProp === 'showInfo' ||
+            (tagLower === 'switch' && mappedProp === 'value') ||
             mappedProp === 'secureTextEntry' ||
             mappedProp === 'autoFocus'
           ) {
@@ -1111,7 +1234,8 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       );
     }
 
-    // Events
+    // Events (and model:* two-way sync)
+    const modelHandledEvents = new Set<string>();
     for (const ev of node.events) {
       const rnEvent =
         customTarget && !isStubbedBuiltin ? `on${toPascalCase(ev.name)}` : rule.eventMap?.[ev.name];
@@ -1126,6 +1250,9 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         });
         continue;
       }
+
+      const matchingModel = modelBindings.find((m) => m.rnEvent === rnEvent);
+      if (matchingModel) modelHandledEvents.add(rnEvent);
 
       if (ev.handler === '__noop__') {
         jsxAttrs.push(
@@ -1147,8 +1274,47 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           ev.name === 'change');
 
       let eventExpr: t.Expression;
-      if (!needsWxmlEvent) {
+      if (!needsWxmlEvent && !matchingModel) {
         eventExpr = handlerMember;
+      } else if (matchingModel) {
+        const valId = t.identifier('value');
+        if (matchingModel.paramType === 'string') {
+          valId.typeAnnotation = t.tsTypeAnnotation(t.tsStringKeyword());
+        } else if (matchingModel.paramType === 'boolean') {
+          valId.typeAnnotation = t.tsTypeAnnotation(t.tsBooleanKeyword());
+        } else {
+          valId.typeAnnotation = t.tsTypeAnnotation(t.tsUnknownKeyword());
+        }
+        const modelCall = t.expressionStatement(
+          t.optionalCallExpression(
+            t.memberExpression(t.identifier('handlers'), t.identifier('__setModelValue')),
+            [t.stringLiteral(matchingModel.path), t.identifier('value')],
+            true,
+          ),
+        );
+        let userCallStmt: t.Statement;
+        if (paramCount === 0) {
+          userCallStmt = t.expressionStatement(t.callExpression(handlerMember, []));
+        } else if (needsWxmlEvent) {
+          usedRuntimeWxmlHelpers.add('createWxmlEvent');
+          const datasetObj = t.objectExpression(datasetEntries);
+          const detailObj =
+            ev.name === 'input' || ev.name === 'change'
+              ? t.objectExpression([t.objectProperty(t.identifier('value'), t.identifier('value'))])
+              : t.objectExpression([]);
+          const callArgs: t.Expression[] = [t.stringLiteral(ev.name), detailObj, datasetObj];
+          if (idExpr) callArgs.push(idExpr);
+          userCallStmt = t.expressionStatement(
+            t.callExpression(handlerMember, [
+              t.callExpression(t.identifier('createWxmlEvent'), callArgs),
+            ]),
+          );
+        } else {
+          userCallStmt = t.expressionStatement(t.callExpression(handlerMember, []));
+        }
+        eventExpr = t.arrowFunctionExpression([valId], t.blockStatement([modelCall, userCallStmt]));
+      } else if (paramCount === 0 && (ev.name === 'input' || ev.name === 'change')) {
+        eventExpr = t.arrowFunctionExpression([], t.callExpression(handlerMember, []));
       } else {
         usedRuntimeWxmlHelpers.add('createWxmlEvent');
         const datasetObj = t.objectExpression(datasetEntries);
@@ -1182,6 +1348,29 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       // If disabled and has tap, React Native Pressable already respects disabled prop
       void disabledAttr;
       jsxAttrs.push(t.jsxAttribute(t.jsxIdentifier(rnEvent), t.jsxExpressionContainer(eventExpr)));
+    }
+
+    for (const mb of modelBindings) {
+      if (modelHandledEvents.has(mb.rnEvent)) continue;
+      const valId = t.identifier('value');
+      if (mb.paramType === 'string') {
+        valId.typeAnnotation = t.tsTypeAnnotation(t.tsStringKeyword());
+      } else if (mb.paramType === 'boolean') {
+        valId.typeAnnotation = t.tsTypeAnnotation(t.tsBooleanKeyword());
+      } else {
+        valId.typeAnnotation = t.tsTypeAnnotation(t.tsUnknownKeyword());
+      }
+      const modelExpr = t.arrowFunctionExpression(
+        [valId],
+        t.optionalCallExpression(
+          t.memberExpression(t.identifier('handlers'), t.identifier('__setModelValue')),
+          [t.stringLiteral(mb.path), t.identifier('value')],
+          true,
+        ),
+      );
+      jsxAttrs.push(
+        t.jsxAttribute(t.jsxIdentifier(mb.rnEvent), t.jsxExpressionContainer(modelExpr)),
+      );
     }
 
     const isTextElement = rnTag === 'Text';
@@ -1224,8 +1413,14 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
 
   let rootJsxChildren = convertNodesToJsxList(component.template, new Set(), false);
 
-  // If page has a `page` style rule, wrap root in a View with styles.__page__
-  if (pageStyleBucket && Object.keys(pageStyleBucket.declarations).length > 0) {
+  // If page has a `page` style rule or component has `:host` style rule, wrap root in a View
+  const rootWrapperStyleKey =
+    pageStyleBucket && Object.keys(pageStyleBucket.declarations).length > 0
+      ? '__page__'
+      : hostStyleBucket && Object.keys(hostStyleBucket.declarations).length > 0
+        ? '__host__'
+        : null;
+  if (rootWrapperStyleKey) {
     usedRnImports.add('View');
     rootJsxChildren = [
       t.jsxElement(
@@ -1235,7 +1430,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
             t.jsxAttribute(
               t.jsxIdentifier('style'),
               t.jsxExpressionContainer(
-                t.memberExpression(t.identifier('styles'), t.identifier('__page__')),
+                t.memberExpression(t.identifier('styles'), t.identifier(rootWrapperStyleKey)),
               ),
             ),
           ],
@@ -1275,6 +1470,26 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           .sort()
           .map((n) => t.importSpecifier(t.identifier(n), t.identifier(n))),
         t.stringLiteral(`${opts.runtimeRelDir}/wxml`),
+      ),
+    );
+  }
+  for (const [tplId, names] of [...usedRuntimeModuleImports.entries()].sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    imports.push(
+      t.importDeclaration(
+        [...names].sort().map((n) => t.importSpecifier(t.identifier(n), t.identifier(n))),
+        t.stringLiteral(`${opts.runtimeRelDir}/${tplId}`),
+      ),
+    );
+  }
+  for (const [pkgName, names] of [...usedPackageNamedImports.entries()].sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    imports.push(
+      t.importDeclaration(
+        [...names].sort().map((n) => t.importSpecifier(t.identifier(n), t.identifier(n))),
+        t.stringLiteral(pkgName),
       ),
     );
   }
@@ -1342,9 +1557,15 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
   const rawCode = generate(program, { jsescOption: { minimal: true } }).code;
   const formatted = await formatTypeScript(rawCode, `${pascal}View.tsx`);
 
+  const usedRuntimeHelpers = new Set<RuntimeTemplateId>(usedRuntimeModuleImports.keys());
+  if (usedRuntimeWxmlHelpers.size > 0) {
+    usedRuntimeHelpers.add('wxml');
+  }
+
   return {
     code: formatted,
-    usedRuntimeHelpers: usedRuntimeWxmlHelpers.size > 0 ? new Set(['wxml']) : new Set(),
+    usedRuntimeHelpers,
     usedAssets,
+    usedComponentDependencies,
   };
 }

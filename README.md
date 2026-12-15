@@ -138,6 +138,12 @@ Start both the local compiler HTTP server and the Vite React Playground:
 pnpm dev
 ```
 
+## Documentation
+
+- [Roadmap](./docs/roadmap.md) — Milestones (`M6.1`–`M6.3`) for runtime verification, Tier 0/1 capabilities, and CLI distribution (`0.0.1`)
+- [Compatibility Matrix](./docs/compatibility.md) — Implemented WXML, JS/TS, WXSS, WXS, Config, and React Native capabilities
+- [Upstream Reference](./docs/upstream.md) — Referenced WeChat specs (`refs/weapp-reference`), `wechat-miniprogram/glass-easel`, and `NervJS/taro` semantics
+
 ## Author
 
 - **tbxark**

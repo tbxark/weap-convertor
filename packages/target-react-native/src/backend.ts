@@ -36,6 +36,7 @@ async function emitSingleUnit(opts: {
   usedRuntimeTemplates: Set<RuntimeTemplateId>;
   apiCaps: Map<string, TargetApiCapability>;
   usedAssets: Set<string>;
+  extraComponentDeps: Record<string, string>;
 }): Promise<GeneratedFile[]> {
   const {
     component,
@@ -50,6 +51,7 @@ async function emitSingleUnit(opts: {
     usedRuntimeTemplates,
     apiCaps,
     usedAssets,
+    extraComponentDeps,
   } = opts;
 
   const pascal = toPascalCase(component.name);
@@ -57,7 +59,7 @@ async function emitSingleUnit(opts: {
   const files: GeneratedFile[] = [];
 
   const isPage = component.kind === 'page';
-  const { buckets, nodeStyleKeys, nodeTextStyleKeys, pageStyleBucket } =
+  const { buckets, nodeStyleKeys, nodeTextStyleKeys, pageStyleBucket, hostStyleBucket } =
     collectComponentStyleBuckets(
       component.template,
       component.styles,
@@ -115,6 +117,7 @@ async function emitSingleUnit(opts: {
     pageStyleBucket,
     component.styles,
     ctx.options,
+    hostStyleBucket,
   );
   const typesCode = await generateTypesFile(
     component,
@@ -132,6 +135,7 @@ async function emitSingleUnit(opts: {
     nodeTextStyleKeys,
     styleBuckets: buckets,
     ...(pageStyleBucket ? { pageStyleBucket } : {}),
+    ...(hostStyleBucket ? { hostStyleBucket } : {}),
     templatesMap,
     pluginComponentRules: componentRules,
     ctx,
@@ -142,6 +146,7 @@ async function emitSingleUnit(opts: {
 
   for (const a of viewRes.usedAssets) usedAssets.add(a);
   for (const h of viewRes.usedRuntimeHelpers) usedRuntimeTemplates.add(h);
+  Object.assign(extraComponentDeps, viewRes.usedComponentDependencies);
 
   const ctrlRes = await generateControllerAndIndex({
     component,
@@ -158,6 +163,19 @@ async function emitSingleUnit(opts: {
       support: info.rule.support,
       count: (prev?.count ?? 0) + info.count,
       dependencies: { ...(prev?.dependencies ?? {}), ...info.rule.dependencies },
+      ...(prev?.permissions || info.rule.permissions
+        ? {
+            permissions: {
+              ios: { ...(prev?.permissions?.ios ?? {}), ...(info.rule.permissions?.ios ?? {}) },
+              android: [
+                ...new Set([
+                  ...(prev?.permissions?.android ?? []),
+                  ...(info.rule.permissions?.android ?? []),
+                ]),
+              ],
+            },
+          }
+        : {}),
     });
   }
 
@@ -190,6 +208,7 @@ export const reactNativeTarget: TargetBackend = {
     const usedRuntimeTemplates = new Set<RuntimeTemplateId>();
     const apiCapabilities = new Map<string, TargetApiCapability>();
     const usedAssets = new Set<string>();
+    const extraComponentDeps: Record<string, string> = {};
 
     const files = await emitSingleUnit({
       component: input.component,
@@ -204,7 +223,16 @@ export const reactNativeTarget: TargetBackend = {
       usedRuntimeTemplates,
       apiCaps: apiCapabilities,
       usedAssets,
+      extraComponentDeps,
     });
+
+    if (Object.keys(extraComponentDeps).length > 0) {
+      apiCapabilities.set('component.deps', {
+        support: 'adapter',
+        count: Object.keys(extraComponentDeps).length,
+        dependencies: extraComponentDeps,
+      });
+    }
 
     for (const tplId of [...usedRuntimeTemplates].sort()) {
       const tpl = getRuntimeTemplate(tplId);
@@ -228,6 +256,7 @@ export const reactNativeTarget: TargetBackend = {
     ]);
     const apiCapabilities = new Map<string, TargetApiCapability>();
     const usedAssets = new Set<string>();
+    const extraComponentDeps: Record<string, string> = {};
     const rawFiles: GeneratedFile[] = [];
 
     for (const unit of units) {
@@ -244,6 +273,7 @@ export const reactNativeTarget: TargetBackend = {
         usedRuntimeTemplates,
         apiCaps: apiCapabilities,
         usedAssets,
+        extraComponentDeps,
       });
       rawFiles.push(...unitFiles);
     }
@@ -270,9 +300,28 @@ export const reactNativeTarget: TargetBackend = {
     }
 
     if (project.appConfig) {
-      const extraDeps: Record<string, string> = {};
+      const extraDeps: Record<string, string> = { ...extraComponentDeps };
+      const extraPermissions: { ios: Record<string, string>; android: string[] } = {
+        ios: {},
+        android: [],
+      };
       for (const [, info] of apiCapabilities) {
         Object.assign(extraDeps, info.dependencies);
+        if (info.permissions?.ios) {
+          Object.assign(extraPermissions.ios, info.permissions.ios);
+        }
+        if (info.permissions?.android) {
+          for (const p of info.permissions.android) {
+            if (!extraPermissions.android.includes(p)) extraPermissions.android.push(p);
+          }
+        }
+      }
+      if (Object.keys(extraComponentDeps).length > 0) {
+        apiCapabilities.set('component.deps', {
+          support: 'adapter',
+          count: Object.keys(extraComponentDeps).length,
+          dependencies: extraComponentDeps,
+        });
       }
       const projectName = basenamePosix(project.root || 'weapp-app') || 'weapp-app';
       const scaffoldFiles = await generateProjectScaffold({
@@ -281,6 +330,7 @@ export const reactNativeTarget: TargetBackend = {
         ...(project.appScript ? { appScript: project.appScript } : {}),
         components: project.components,
         extraDependencies: extraDeps,
+        extraPermissions,
         options: ctx.options,
       });
       files.push(...scaffoldFiles);
