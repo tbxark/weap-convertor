@@ -29,5 +29,6 @@
     "postcss-value-parser": "4.2.0",
     "sass": "1.109.0",
     "source-map": "0.8.0"
-  }
+  },
+  "private": true
 }

@@ -333,6 +333,7 @@ export interface ComponentIR {
   name: string;
   kind: 'page' | 'component' | 'app' | 'view';
   source: string;
+  sourceLineOffsets?: number[];
   template: UiNode[];
   script?: ScriptIR;
   styles: StyleRuleIR[];

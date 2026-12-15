@@ -15,7 +15,7 @@ import {
   type TargetEmitResult,
   type UiNode,
 } from '@weapp-convertor/core';
-import { collectComponentStyleBuckets } from '@weapp-convertor/compiler-style';
+import { collectComponentStyleBuckets, isTextOnlyStyleProp } from '@weapp-convertor/compiler-style';
 import { getRuntimeTemplate, type RuntimeTemplateId } from '@weapp-convertor/runtime';
 import { generateControllerAndIndex } from './controller-codegen.js';
 import { generateProjectScaffold } from './project-codegen.js';
@@ -66,6 +66,11 @@ async function emitSingleUnit(opts: {
       appStyles,
       component.config,
       isPage,
+      {
+        splitTextOnlyProps: true,
+        isTextOnlyProp: isTextOnlyStyleProp,
+        textContainerTags: new Set(['button']),
+      },
     );
 
   const wxsImports = new Map<string, string>();
@@ -189,6 +194,9 @@ async function emitSingleUnit(opts: {
   addCodeFile('styles.ts', stylesCode);
   addCodeFile('types.ts', typesCode);
   addCodeFile(`${pascal}View.tsx`, viewRes.code);
+  if (viewRes.sourceMap) {
+    addCodeFile(`${pascal}View.tsx.map`, viewRes.sourceMap);
+  }
   if (ctrlRes.hookCode) {
     addCodeFile(`use${pascal}.ts`, ctrlRes.hookCode);
   }

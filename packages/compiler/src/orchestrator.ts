@@ -31,7 +31,11 @@ import {
   parseAppConfig,
   parseComponentConfig,
 } from '@weapp-convertor/compiler-config';
-import { BUILTIN_COMPONENT_RULES, reactNativeTarget } from '@weapp-convertor/target-react-native';
+import {
+  BUILTIN_COMPONENT_RULES,
+  createReactNativeTier1Plugin,
+  reactNativeTarget,
+} from '@weapp-convertor/target-react-native';
 import { linkComponent } from './linker.js';
 import { PluginRegistry } from './plugins.js';
 import { buildManifestAndReports } from './report.js';
@@ -68,7 +72,11 @@ export async function compile(
   const registry = new PluginRegistry();
   registry.registerBuiltinTarget(reactNativeTarget);
   registry.loadTargets(options.targets, ctx);
-  registry.loadPlugins(options.plugins, ctx);
+  const plugins = [
+    ...(options.tier1 && options.target === 'react-native' ? [createReactNativeTier1Plugin()] : []),
+    ...(options.plugins ?? []),
+  ];
+  registry.loadPlugins(plugins, ctx);
 
   const inputHash = sha256(
     stableStringify({
@@ -202,7 +210,11 @@ export async function compileProject(
   const registry = new PluginRegistry();
   registry.registerBuiltinTarget(reactNativeTarget);
   registry.loadTargets(options.targets, ctx);
-  registry.loadPlugins(options.plugins, ctx);
+  const plugins = [
+    ...(options.tier1 && options.target === 'react-native' ? [createReactNativeTier1Plugin()] : []),
+    ...(options.plugins ?? []),
+  ];
+  registry.loadPlugins(plugins, ctx);
 
   let projectRoot = '';
   if (await input.fs.exists('project.config.json')) {

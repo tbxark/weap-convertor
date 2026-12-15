@@ -12,6 +12,7 @@ import {
   type Expr,
   type KeyIR,
   type Segment,
+  type SourceSpan,
   type StyleDeclarationIR,
   type UiNode,
 } from '@weapp-convertor/core';
@@ -19,6 +20,7 @@ import { isTextOnlyStyleProp, parseInlineStyleDeclarations } from '@weapp-conver
 import type { RuntimeTemplateId } from '@weapp-convertor/runtime';
 import { formatTypeScript } from './format.js';
 import { BUILTIN_COMPONENT_RULES, UNSUPPORTED_BUILTIN_TAGS } from './registry.js';
+import { buildFormattedViewSourceMap } from './sourcemap.js';
 import type { StyleBucketInput } from './styles-codegen.js';
 import { toExternalClassPropName } from './types-codegen.js';
 
@@ -323,6 +325,7 @@ export interface ViewCodegenOptions {
 
 export interface ViewCodegenResult {
   code: string;
+  sourceMap?: string;
   usedRuntimeHelpers: Set<RuntimeTemplateId>;
   usedAssets: Set<string>;
   usedComponentDependencies: Record<string, string>;
@@ -339,6 +342,11 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     hostStyleBucket,
   } = opts;
   const pascal = toPascalCase(component.name);
+  const spanMap = new WeakMap<t.Node, SourceSpan>();
+  const trackSpan = <N extends t.Node>(astNode: N, span: SourceSpan): N => {
+    spanMap.set(astNode, span);
+    return astNode;
+  };
   const wxsModules = new Set(component.wxsModules.map((w) => w.moduleName));
   const usedRnImports = new Set<string>();
   const usedReactImports = new Set<string>();
@@ -490,10 +498,13 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           );
         }
         return [
-          t.jsxElement(
-            t.jsxOpeningElement(t.jsxIdentifier('Text'), textAttrs, false),
-            t.jsxClosingElement(t.jsxIdentifier('Text')),
-            segChildren,
+          trackSpan(
+            t.jsxElement(
+              t.jsxOpeningElement(t.jsxIdentifier('Text'), textAttrs, false),
+              t.jsxClosingElement(t.jsxIdentifier('Text')),
+              segChildren,
+            ),
+            node.span,
           ),
         ];
       }
@@ -518,7 +529,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
             currentExpr = t.conditionalExpression(testExpr, branchExpr, currentExpr);
           }
         }
-        return [t.jsxExpressionContainer(currentExpr)];
+        return [trackSpan(t.jsxExpressionContainer(currentExpr), node.span)];
       }
 
       case 'for': {
@@ -562,7 +573,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           const mapCall = t.callExpression(t.memberExpression(entriesCall, t.identifier('map')), [
             mapCb,
           ]);
-          return [t.jsxExpressionContainer(mapCall)];
+          return [trackSpan(t.jsxExpressionContainer(mapCall), node.span)];
         }
         const bodyExpr = wrapSingleOrFragment(bodyItems, keyExpr);
         usedRuntimeWxmlHelpers.add('assertArray');
@@ -574,16 +585,24 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         const mapCall = t.callExpression(t.memberExpression(guardedSrc, t.identifier('map')), [
           mapCb,
         ]);
-        return [t.jsxExpressionContainer(mapCall)];
+        return [trackSpan(t.jsxExpressionContainer(mapCall), node.span)];
       }
 
       case 'slot': {
         if (!node.name) {
-          return [t.jsxExpressionContainer(t.identifier('children'))];
+          return [trackSpan(t.jsxExpressionContainer(t.identifier('children')), node.span)];
         }
         return [
-          t.jsxExpressionContainer(
-            t.optionalMemberExpression(t.identifier('slots'), t.identifier(node.name), false, true),
+          trackSpan(
+            t.jsxExpressionContainer(
+              t.optionalMemberExpression(
+                t.identifier('slots'),
+                t.identifier(node.name),
+                false,
+                true,
+              ),
+            ),
+            node.span,
           ),
         ];
       }
@@ -648,26 +667,29 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       case 'unsupported': {
         usedRnImports.add('View');
         return [
-          t.jsxElement(
-            t.jsxOpeningElement(
-              t.jsxIdentifier('View'),
-              [
-                t.jsxAttribute(
-                  t.jsxIdentifier('accessibilityLabel'),
-                  t.stringLiteral(`Unsupported: ${node.feature}`),
-                ),
-              ],
-              true,
+          trackSpan(
+            t.jsxElement(
+              t.jsxOpeningElement(
+                t.jsxIdentifier('View'),
+                [
+                  t.jsxAttribute(
+                    t.jsxIdentifier('accessibilityLabel'),
+                    t.stringLiteral(`Unsupported: ${node.feature}`),
+                  ),
+                ],
+                true,
+              ),
+              null,
+              [],
             ),
-            null,
-            [],
+            node.span,
           ),
         ];
       }
 
       case 'element': {
         return wrapWithLetBindings(node.letBindings, boundLocals, (innerLocals) => [
-          convertElementNode(node, innerLocals, insideTextContext),
+          trackSpan(convertElementNode(node, innerLocals, insideTextContext), node.span),
         ]);
       }
     }
@@ -1557,13 +1579,28 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
   const rawCode = generate(program, { jsescOption: { minimal: true } }).code;
   const formatted = await formatTypeScript(rawCode, `${pascal}View.tsx`);
 
+  let sourceMap: string | undefined;
+  let finalCode = formatted;
+  if (ctx.options.emitSourceMaps && component.sourceLineOffsets) {
+    sourceMap = buildFormattedViewSourceMap({
+      rawProgram: program,
+      formattedCode: formatted,
+      generatedFile: `${pascal}View.tsx`,
+      wxmlSource: component.source,
+      lineOffsets: component.sourceLineOffsets,
+      spanMap,
+    });
+    finalCode = `${formatted}//# sourceMappingURL=${pascal}View.tsx.map\n`;
+  }
+
   const usedRuntimeHelpers = new Set<RuntimeTemplateId>(usedRuntimeModuleImports.keys());
   if (usedRuntimeWxmlHelpers.size > 0) {
     usedRuntimeHelpers.add('wxml');
   }
 
   return {
-    code: formatted,
+    code: finalCode,
+    ...(sourceMap ? { sourceMap } : {}),
     usedRuntimeHelpers,
     usedAssets,
     usedComponentDependencies,

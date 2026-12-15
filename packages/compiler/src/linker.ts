@@ -879,12 +879,18 @@ export async function linkComponent(opts: {
     handlers.push({ name: h, signature: sig });
   }
 
+  const sourceLineOffsets: number[] = [0];
+  for (let i = 0; i < wxmlSource.length; i++) {
+    if (wxmlSource[i] === '\n') sourceLineOffsets.push(i + 1);
+  }
+
   const ir: ComponentIR = {
     irVersion: IR_VERSION,
     id,
     name,
     kind,
     source: normWxml,
+    sourceLineOffsets,
     template,
     ...(effectiveScript ? { script: effectiveScript } : {}),
     styles,

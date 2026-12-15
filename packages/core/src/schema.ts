@@ -40,6 +40,7 @@ export const ConfigFileSchema = z
     eventMode: EventModeSchema.optional(),
     emitIR: z.boolean().optional(),
     emitSourceMaps: z.boolean().optional(),
+    tier1: z.boolean().optional(),
     resolveAlias: z.record(z.string(), z.string()).optional(),
     styles: StylesConfigSchema.optional(),
     ignore: z.array(z.string()).optional(),
@@ -72,6 +73,7 @@ export const DEFAULT_COMPILE_OPTIONS: Omit<
   ignore: string[];
   emitIR: boolean;
   emitSourceMaps: boolean;
+  tier1: boolean;
 } = {
   migration: 'view',
   mode: 'strict',
@@ -84,6 +86,7 @@ export const DEFAULT_COMPILE_OPTIONS: Omit<
   eventMode: 'wxml-subset',
   emitIR: false,
   emitSourceMaps: true,
+  tier1: false,
   ignore: ['**/node_modules/**', '**/dist/**'],
 };
 
@@ -105,6 +108,7 @@ export function normalizeCompileOptions(
     ...(partial?.eventMode !== undefined ? { eventMode: partial.eventMode } : {}),
     ...(partial?.emitIR !== undefined ? { emitIR: partial.emitIR } : {}),
     ...(partial?.emitSourceMaps !== undefined ? { emitSourceMaps: partial.emitSourceMaps } : {}),
+    ...(partial?.tier1 !== undefined ? { tier1: partial.tier1 } : {}),
     ...(partial?.styles !== undefined ? { styles: partial.styles } : {}),
     ...(partial?.resolveAlias !== undefined ? { resolveAlias: partial.resolveAlias } : {}),
     ...(partial?.miniprogramRoot !== undefined ? { miniprogramRoot: partial.miniprogramRoot } : {}),
@@ -128,6 +132,7 @@ export function normalizeCompileOptions(
     eventMode: merged.eventMode,
     emitIR: merged.emitIR,
     emitSourceMaps: merged.emitSourceMaps,
+    tier1: Boolean(merged.tier1),
     ignore: merged.ignore,
   };
   if (merged.fixedWidth !== undefined) serializablePart['fixedWidth'] = merged.fixedWidth;

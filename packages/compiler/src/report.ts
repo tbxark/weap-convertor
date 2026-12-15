@@ -142,6 +142,7 @@ export function buildManifestAndReports(opts: {
       eventMode: options.eventMode,
       emitIR: options.emitIR,
       emitSourceMaps: options.emitSourceMaps,
+      tier1: Boolean(options.tier1),
       styles: options.styles,
     }),
   );

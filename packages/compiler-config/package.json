@@ -21,5 +21,6 @@
   "dependencies": {
     "@weapp-convertor/core": "workspace:*",
     "zod": "4.6.7"
-  }
+  },
+  "private": true
 }

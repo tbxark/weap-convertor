@@ -150,12 +150,24 @@ export function resolveCascadeForElement(
   return { declarations, matchedSelectors };
 }
 
-export function collectComponentStyleBuckets(
+export interface StyleCascadeOptions {
+  /** Split text-only CSS properties off container nodes (needed for React Native ViewStyle vs TextStyle). */
+  splitTextOnlyProps?: boolean;
+  /** Platform-specific predicate determining whether a property is text-only. */
+  isTextOnlyProp?: (prop: string) => boolean;
+  /** Container tags (e.g. "button") whose direct text children receive a separate text style bucket. */
+  textContainerTags?: ReadonlySet<string>;
+}
+
+const DEFAULT_RN_TEXT_CONTAINERS = new Set(['button']);
+
+export function collectGenericStyleBuckets(
   template: readonly UiNode[],
   componentRules: readonly StyleRuleIR[],
   appRules: readonly StyleRuleIR[],
   config: ComponentConfigIR,
   isPage: boolean,
+  cascadeOptions: StyleCascadeOptions = {},
 ): {
   buckets: Map<string, ComputedStyleBucket>;
   nodeStyleKeys: Map<string, string[]>;
@@ -163,6 +175,11 @@ export function collectComponentStyleBuckets(
   pageStyleBucket?: ComputedStyleBucket;
   hostStyleBucket?: ComputedStyleBucket;
 } {
+  const splitTextOnlyProps = cascadeOptions.splitTextOnlyProps ?? false;
+  const isTextOnlyProp = splitTextOnlyProps
+    ? (cascadeOptions.isTextOnlyProp ?? isTextOnlyStyleProp)
+    : () => false;
+  const textContainerTags = cascadeOptions.textContainerTags ?? DEFAULT_RN_TEXT_CONTAINERS;
   // Respect styleIsolation (§7.2)
   const useAppRules =
     isPage ||
@@ -222,7 +239,7 @@ export function collectComponentStyleBuckets(
     const pageViewDecls: Record<string, StyleDeclarationIR> = {};
     const pageTextDecls: Record<string, StyleDeclarationIR> = {};
     for (const [k, d] of Object.entries(pageResolved.declarations)) {
-      if (isTextOnlyStyleProp(k)) pageTextDecls[k] = d;
+      if (isTextOnlyProp(k)) pageTextDecls[k] = d;
       else pageViewDecls[k] = d;
     }
     initialInheritedText = pageTextDecls;
@@ -247,7 +264,7 @@ export function collectComponentStyleBuckets(
     const hostViewDecls: Record<string, StyleDeclarationIR> = {};
     const hostTextDecls: Record<string, StyleDeclarationIR> = {};
     for (const [k, d] of Object.entries(hostResolved.declarations)) {
-      if (isTextOnlyStyleProp(k)) hostTextDecls[k] = d;
+      if (isTextOnlyProp(k)) hostTextDecls[k] = d;
       else hostViewDecls[k] = d;
     }
     initialInheritedText = hostTextDecls;
@@ -319,7 +336,13 @@ export function collectComponentStyleBuckets(
           effectiveRules,
         );
 
-        if (tagLower === 'text') {
+        if (!splitTextOnlyProps) {
+          if (Object.keys(declarations).length > 0) {
+            const styleKey = addBucket(node.tag, staticClasses, matchedSelectors, declarations);
+            nodeStyleKeys.set(node.id, [styleKey]);
+          }
+          walk(node.children, [...ancestors, elCtx], inheritedText);
+        } else if (tagLower === 'text') {
           const mergedText: Record<string, StyleDeclarationIR> = {
             ...inheritedText,
             ...declarations,
@@ -334,7 +357,7 @@ export function collectComponentStyleBuckets(
           const nonTextDecls: Record<string, StyleDeclarationIR> = {};
           const ownTextDecls: Record<string, StyleDeclarationIR> = {};
           for (const [k, d] of Object.entries(declarations)) {
-            if (isTextOnlyStyleProp(k)) {
+            if (isTextOnlyProp(k)) {
               ownTextDecls[k] = d;
             } else {
               nonTextDecls[k] = d;
@@ -346,7 +369,7 @@ export function collectComponentStyleBuckets(
             const styleKey = addBucket(node.tag, staticClasses, matchedSelectors, nonTextDecls);
             nodeStyleKeys.set(node.id, [styleKey]);
           }
-          if (tagLower === 'button' && Object.keys(nextInheritedText).length > 0) {
+          if (textContainerTags.has(tagLower) && Object.keys(nextInheritedText).length > 0) {
             const btnTextKey = addBucket(
               `${node.tag}_text`,
               staticClasses.map((c) => `${c}_text`),
@@ -413,4 +436,22 @@ export function collectComponentStyleBuckets(
     ...(pageStyleBucket ? { pageStyleBucket } : {}),
     ...(hostStyleBucket ? { hostStyleBucket } : {}),
   };
+}
+
+export function collectComponentStyleBuckets(
+  template: readonly UiNode[],
+  componentRules: readonly StyleRuleIR[],
+  appRules: readonly StyleRuleIR[],
+  config: ComponentConfigIR,
+  isPage: boolean,
+  cascadeOptions: StyleCascadeOptions = { splitTextOnlyProps: true },
+) {
+  return collectGenericStyleBuckets(
+    template,
+    componentRules,
+    appRules,
+    config,
+    isPage,
+    cascadeOptions,
+  );
 }

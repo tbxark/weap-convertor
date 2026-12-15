@@ -589,9 +589,28 @@ export async function generateControllerAndIndex(opts: {
       );
       if (lowered.hasPropsRef) takesProps = true;
       if (lc.name === 'onLoad' && lc.method.paramNames[0]) {
+        const initExpr =
+          component.kind === 'page'
+            ? t.logicalExpression(
+                '??',
+                t.optionalMemberExpression(
+                  t.optionalMemberExpression(
+                    t.identifier('props'),
+                    t.identifier('route'),
+                    false,
+                    true,
+                  ),
+                  t.identifier('params'),
+                  false,
+                  true,
+                ),
+                t.objectExpression([]),
+              )
+            : t.objectExpression([]);
+        if (component.kind === 'page') takesProps = true;
         mountStmts.push(
           t.variableDeclaration('const', [
-            t.variableDeclarator(t.identifier(lc.method.paramNames[0]), t.objectExpression([])),
+            t.variableDeclarator(t.identifier(lc.method.paramNames[0]), initExpr),
           ]),
         );
       }

@@ -43,8 +43,8 @@ Scope: React Native is the sole production target for the current cycle (the `Ta
 
 **Goal:** Ship a zero-friction standalone CLI package without exposing internal workspace package churn.
 
-- [ ] **Bundled `weapp-convertor` CLI Package**
-  - Mark internal `@weapp-convertor/*` workspace packages `"private": true`.
-  - Bundle the CLI + compiler pipeline into a single publishable `weapp-convertor` npm package supporting `npx weapp-convertor` / `pnpm dlx weapp-convertor` (`--version`, `compile`, `inspect`, `watch`, `serve`), keeping native/preprocessor runtime deps (`less`, `sass`, `postcss`, `@babel/*`, `htmlparser2`) cleanly externalized or verified.
-- [ ] **Tarball & Clean-Room Smoke Tests**
-  - Verify `npm pack` tarball installation inside an isolated temp directory on CI before every release tag.
+- [x] **Bundled `weapp-convertor` CLI Package**
+  - Marked internal `@weapp-convertor/*` workspace packages `"private": true`.
+  - Bundled the CLI + compiler pipeline via [build-cli-package.mjs](../scripts/build-cli-package.mjs) (`rolldown`) into a single publishable `weapp-convertor` npm package under `dist/weapp-convertor` supporting `npx weapp-convertor` / `pnpm dlx weapp-convertor` (`--version`, `compile`, `inspect`, `watch`, `serve`, `--tier1`), keeping native/preprocessor runtime deps (`less`, `sass`, `postcss`, `@babel/*`, `htmlparser2`) cleanly externalized.
+- [x] **Tarball & Clean-Room Smoke Tests**
+  - Added [test-tarball.mjs](../scripts/test-tarball.mjs) verifying `npm pack` tarball extraction and CLI execution (`--version`, `inspect`, `compile`, `--tier1`, `serve`) inside an isolated temp directory on CI.

@@ -76,6 +76,7 @@ export interface CompileOptions {
   targets?: TargetBackend[];
   emitIR?: boolean;
   emitSourceMaps?: boolean;
+  tier1?: boolean;
   resolveAlias?: Record<string, string>;
   miniprogramRoot?: string;
   styles?: {

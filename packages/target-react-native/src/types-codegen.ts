@@ -65,6 +65,13 @@ export async function generateTypesFile(
     propsEntries.push(`  layoutWidth?: number;`);
   }
 
+  if (
+    component.kind === 'page' &&
+    component.script?.lifecycle.some((l) => l.name === 'onLoad' && l.method.paramNames.length > 0)
+  ) {
+    propsEntries.push(`  route?: { params?: Record<string, string | undefined> };`);
+  }
+
   for (const field of component.contract.dataFields) {
     // Avoid duplicating props already listed in dataEntries
     if (component.contract.props.some((p) => p.name === field.name)) continue;

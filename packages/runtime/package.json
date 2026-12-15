@@ -20,5 +20,6 @@
   },
   "dependencies": {
     "@weapp-convertor/core": "workspace:*"
-  }
+  },
+  "private": true
 }

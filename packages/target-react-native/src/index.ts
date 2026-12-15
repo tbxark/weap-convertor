@@ -5,5 +5,6 @@ export * from './types-codegen.js';
 export * from './view-codegen.js';
 export * from './controller-codegen.js';
 export * from './project-codegen.js';
+export * from './sourcemap.js';
 export * from './tier1-plugin.js';
 export * from './backend.js';

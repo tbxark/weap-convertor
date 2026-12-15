@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+const require = createRequire(import.meta.url);
 const ROOT = process.cwd();
 const CLI_BIN = path.join(ROOT, 'apps/cli/dist/bin.js');
 const MP_EXAMPLE = path.join(ROOT, 'examples/miniprogram');
@@ -74,6 +76,44 @@ async function verifyBundleImports(outDir) {
   }
 }
 
+async function verifyHeadlessBundle(outDir) {
+  const vitePkg = require.resolve(
+    path.join(ROOT, 'apps/playground/node_modules/vite/package.json'),
+  );
+  const rolldownPath = createRequire(vitePkg).resolve('rolldown');
+  const { rolldown } = await import(rolldownPath);
+
+  const assetStubPlugin = {
+    name: 'rn-asset-stub',
+    load(id) {
+      if (/\.(png|jpe?g|gif|webp|svg)$/i.test(id)) {
+        return 'export default 1;';
+      }
+      return null;
+    },
+  };
+
+  const bundle = await rolldown({
+    input: path.join(outDir, 'App.tsx'),
+    external: (id) =>
+      id === 'react' ||
+      id.startsWith('react/') ||
+      id === 'react-native' ||
+      id.startsWith('@react-navigation/') ||
+      id === 'react-native-safe-area-context' ||
+      id === 'react-native-screens',
+    plugins: [assetStubPlugin],
+  });
+  try {
+    const out = await bundle.generate({ format: 'esm' });
+    if (!out.output[0]?.code) {
+      throw new Error(`Empty bundle output for ${outDir}`);
+    }
+  } finally {
+    await bundle.close();
+  }
+}
+
 async function runRnTypecheckCompile(sourceDir, outDir) {
   await fs.rm(outDir, { recursive: true, force: true });
   const { stdout } = await execFileAsync(
@@ -109,6 +149,7 @@ async function runRnTypecheckCompile(sourceDir, outDir) {
 
   try {
     await verifyBundleImports(outDir);
+    await verifyHeadlessBundle(outDir);
     await execFileAsync(TSC_BIN, ['--noEmit', '-p', path.join(outDir, 'tsconfig.json')], {
       cwd: outDir,
     });

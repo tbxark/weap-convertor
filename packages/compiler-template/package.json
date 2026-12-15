@@ -24,5 +24,6 @@
     "@weapp-convertor/core": "workspace:*",
     "domhandler": "5.0.3",
     "htmlparser2": "12.0.0"
-  }
+  },
+  "private": true
 }

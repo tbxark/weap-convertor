@@ -27,6 +27,7 @@ export function App() {
   const [mode, setMode] = useState<'strict' | 'best-effort'>('strict');
   const [stateMode, setStateMode] = useState<'auto' | 'hooks' | 'store'>('auto');
   const [emitIR, setEmitIR] = useState(false);
+  const [tier1, setTier1] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ApiCompileResponse | null>(null);
@@ -58,6 +59,7 @@ export function App() {
             mode,
             stateMode,
             emitIR,
+            tier1,
           },
         }),
       });
@@ -79,7 +81,7 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, [currentPreset, files, migration, target, mode, stateMode, emitIR]);
+  }, [currentPreset, files, migration, target, mode, stateMode, emitIR, tier1]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -183,6 +185,10 @@ export function App() {
         <label>
           <input type="checkbox" checked={emitIR} onChange={(e) => setEmitIR(e.target.checked)} />
           IR
+        </label>
+        <label title="Enable Tier 1 native adapters (slider, picker, MMKV, location, media, clipboard, network)">
+          <input type="checkbox" checked={tier1} onChange={(e) => setTier1(e.target.checked)} />
+          Tier 1
         </label>
         <button className="primary" onClick={() => void runCompile()} disabled={loading}>
           {loading ? 'Compiling...' : 'Compile'}

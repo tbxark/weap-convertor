@@ -29,5 +29,6 @@
     "@weapp-convertor/core": "workspace:*",
     "@weapp-convertor/runtime": "workspace:*",
     "@weapp-convertor/target-react-native": "workspace:*"
-  }
+  },
+  "private": true
 }

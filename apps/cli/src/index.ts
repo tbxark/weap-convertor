@@ -31,6 +31,7 @@ export interface CliFlags {
   emitIr?: boolean;
   dryRun?: boolean;
   force?: boolean;
+  tier1?: boolean;
 }
 
 async function loadConfigFile(configPath: string | undefined): Promise<Partial<CompileOptions>> {
@@ -54,6 +55,7 @@ function mergeCliOptions(
     ...(flags.rpxMode !== undefined ? { rpxMode: flags.rpxMode } : {}),
     ...(flags.fixedWidth !== undefined ? { fixedWidth: flags.fixedWidth } : {}),
     ...(flags.emitIr !== undefined ? { emitIR: flags.emitIr } : {}),
+    ...(flags.tier1 !== undefined ? { tier1: flags.tier1 } : {}),
   };
 }
 
@@ -97,6 +99,10 @@ export async function runCli(argv: string[]): Promise<number> {
     .option('--fixed-width <px>', 'Fixed width in px when --rpx-mode fixed', Number)
     .option('--format <fmt>', 'Output format: text | json', 'text')
     .option('--emit-ir', 'Emit serialized IR files under migration/ir/')
+    .option(
+      '--tier1',
+      'Enable official opt-in Tier 1 React Native native adapters (MMKV, picker, slider, location, media, clipboard, network)',
+    )
     .option('--dry-run', 'Analyze and plan writes without modifying disk')
     .option('--force', 'Backup and overwrite manually modified generated files')
     .action(async (inputPath: string, flags: CliFlags) => {
@@ -133,6 +139,7 @@ export async function runCli(argv: string[]): Promise<number> {
     .option('--state-mode <mode>', 'State lowering: auto | hooks | store')
     .option('-t, --target <target>', 'Target platform backend (default: react-native)')
     .option('--profile <profile>', 'Target profile: expo | bare | integration')
+    .option('--tier1', 'Enable official opt-in Tier 1 React Native native adapters')
     .option('--format <fmt>', 'Output format: text | json', 'text')
     .action(async (inputPath: string, flags: CliFlags) => {
       const fileCfg = await loadConfigFile(flags.config);
@@ -159,6 +166,7 @@ export async function runCli(argv: string[]): Promise<number> {
     .option('--mode <strictness>', 'Strictness: strict | best-effort')
     .option('--state-mode <mode>', 'State lowering: auto | hooks | store')
     .option('--profile <profile>', 'Target profile: expo | bare | integration')
+    .option('--tier1', 'Enable official opt-in Tier 1 React Native native adapters')
     .option('--force', 'Backup and overwrite manually modified generated files')
     .action(async (inputPath: string, flags: CliFlags) => {
       const fileCfg = await loadConfigFile(flags.config);

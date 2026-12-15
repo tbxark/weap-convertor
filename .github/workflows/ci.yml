@@ -26,3 +26,4 @@ jobs:
       - run: pnpm check:boundaries
       - run: pnpm test
       - run: pnpm test:e2e
+      - run: pnpm test:tarball

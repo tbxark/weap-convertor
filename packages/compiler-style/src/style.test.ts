@@ -8,6 +8,7 @@ import {
 } from '@weapp-convertor/core';
 import {
   collectComponentStyleBuckets,
+  collectGenericStyleBuckets,
   parseInlineStyleDeclarations,
   parseStyleSource,
   resolveCascadeForElement,
@@ -260,5 +261,14 @@ describe('@weapp-convertor/compiler-style', () => {
     const titleDecls = buckets.get(titleKey!)!.declarations;
     expect(titleDecls['color']?.value).toEqual({ kind: 'string', value: '#222222' });
     expect(titleDecls['fontSize']?.value).toEqual({ kind: 'number', value: 30, unit: 'rpx' });
+
+    // Platform-agnostic collectGenericStyleBuckets keeps text props on container nodes
+    const generic = collectGenericStyleBuckets(templateNodes, styles.rules, [], config, false, {
+      splitTextOnlyProps: false,
+    });
+    expect(generic.hostStyleBucket?.declarations['color']?.value).toEqual({
+      kind: 'string',
+      value: '#222222',
+    });
   });
 });

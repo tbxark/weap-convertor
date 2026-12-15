@@ -56,4 +56,38 @@ describe('@weapp-convertor/cli', () => {
     expect(res.status).toBe('success');
     expect(res.files.some((f) => f.path.endsWith('useCounter.ts'))).toBe(true);
   });
+
+  it('supports --tier1 CLI flag for opt-in native adapters', async () => {
+    const dir = await makeTempDir('mp-cli-tier1-');
+    const out = await makeTempDir('mp-cli-tier1-out-');
+    await fs.writeFile(path.join(dir, 'app.json'), JSON.stringify({ pages: ['pages/home/index'] }));
+    await fs.mkdir(path.join(dir, 'pages/home'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'pages/home/index.wxml'),
+      '<view><slider value="{{val}}" bindchange="onSlide" /></view>',
+    );
+    await fs.writeFile(
+      path.join(dir, 'pages/home/index.js'),
+      'Page({ data: { val: 10 }, onSlide(e) { this.setData({ val: e.detail.value }); } });',
+    );
+
+    const code = await runCli([
+      'node',
+      'weapp-convertor',
+      'compile',
+      dir,
+      '--migration',
+      'project',
+      '--tier1',
+      '-o',
+      out,
+      '--format',
+      'json',
+    ]);
+    expect(code).toBe(0);
+    const manifest = JSON.parse(
+      await fs.readFile(path.join(out, 'migration/manifest.json'), 'utf8'),
+    ) as { dependencies: Record<string, string> };
+    expect(manifest.dependencies['@react-native-community/slider']).toBe('^4.5.0');
+  });
 });
