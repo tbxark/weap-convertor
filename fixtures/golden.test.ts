@@ -8,12 +8,10 @@ describe('Golden and Security Fixtures', () => {
     const r1 = await compileDirectory(mpDir, {
       migration: 'project',
       mode: 'strict',
-      profile: 'expo',
     });
     const r2 = await compileDirectory(mpDir, {
       migration: 'project',
       mode: 'strict',
-      profile: 'expo',
     });
 
     expect(r1.status).toBe('success');

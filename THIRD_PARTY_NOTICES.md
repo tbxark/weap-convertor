@@ -11,6 +11,7 @@ This project uses the following trusted open-source npm packages:
 - `rolldown` (MIT)
 - `prettier` (MIT)
 - `fflate` (MIT)
+- `create-expo-app` and `expo-template-blank-typescript` (MIT, Copyright 2015-present 650 Industries, Inc.). The generated app includes the template license in `EXPO_TEMPLATE_LICENSE.txt`.
 - `zod` (MIT)
 - `commander` (MIT)
 - `tinyglobby` (MIT)

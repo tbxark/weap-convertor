@@ -92,38 +92,38 @@ export async function verifyProject(directory: string, options: VerifyOptions = 
     const bin = (name: string) => path.join(cwd, 'node_modules/.bin', name);
     if ((await has('node_modules/.bin/tsc')) && (await has('tsconfig.json')))
       await check('typescript', bin('tsc'), ['--noEmit']);
-    const expo = Boolean(pkg.dependencies?.expo);
-    const cli = expo ? 'expo' : 'react-native';
-    if (await has('node_modules/.bin/' + cli)) {
+    if (await has('node_modules/.bin/expo')) {
       const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'weapp-bundle-'));
       try {
         const platform = options.platform ?? 'android';
-        await check(
-          'bundle',
-          bin(cli),
-          expo
-            ? ['export', '--platform', platform, '--output-dir', tmp]
-            : [
-                'bundle',
-                '--platform',
-                platform,
-                '--dev',
-                'false',
-                '--entry-file',
-                pkg.main ?? 'index.ts',
-                '--bundle-output',
-                path.join(tmp, 'index.bundle'),
-              ],
-        );
+        await check('bundle', bin('expo'), ['export', '--platform', platform, '--output-dir', tmp]);
         if (options.platform) {
-          if (await has(platform))
-            await check(platform, bin('react-native'), ['build-' + platform]);
-          else notes.push('Native project missing: ' + platform);
+          if (!(await has(platform))) notes.push('Native project missing: ' + platform);
+          else if (platform === 'ios')
+            await check('ios', bin('expo'), [
+              'run:ios',
+              '--device',
+              'generic',
+              '--no-bundler',
+              '--no-install',
+              '--output',
+              path.join(tmp, 'ios'),
+            ]);
+          else {
+            const wrapper = path.join(
+              cwd,
+              'android',
+              process.platform === 'win32' ? 'gradlew.bat' : 'gradlew',
+            );
+            if (await has(path.relative(cwd, wrapper)))
+              await check('android', wrapper, ['-p', 'android', ':app:assembleDebug']);
+            else notes.push('Missing Android Gradle wrapper.');
+          }
         }
       } finally {
         await fs.rm(tmp, { recursive: true, force: true });
       }
-    } else notes.push('Local Expo or React Native CLI missing');
+    } else notes.push('Local Expo CLI missing');
   }
   const ok =
     !Object.values(checks).includes('FAIL') &&

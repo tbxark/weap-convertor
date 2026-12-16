@@ -77,7 +77,7 @@ describe('Benchmark and Performance Gates (M6.2)', () => {
 
     const res = await compileProject(
       { root: 'bench-shop', fs },
-      { migration: 'project', mode: 'strict', profile: 'expo' },
+      { migration: 'project', mode: 'strict' },
     );
     expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
     expect(res.status).toBe('success');
@@ -139,7 +139,7 @@ describe('Benchmark and Performance Gates (M6.2)', () => {
     const projectStart = performance.now();
     const projectRes = await compileProject(
       { root: 'perf-100', fs: new MemoryVirtualFileSystem(files) },
-      { migration: 'project', mode: 'strict', profile: 'expo' },
+      { migration: 'project', mode: 'strict' },
     );
     const projectElapsed = performance.now() - projectStart;
 

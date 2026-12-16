@@ -8,10 +8,18 @@ import {
   type CompilationContext,
   type ComponentIR,
   type MethodIR,
+  type RouteIR,
   type ScriptIR,
 } from '@weapp-convertor/core';
 import type { RuntimeTemplateId } from '@weapp-convertor/runtime';
 import { formatTypeScript } from './format.js';
+import {
+  lowerNativeNavigation,
+  NATIVE_NAVIGATION_KEY,
+  NAVIGATION_ID,
+  REACT_NAVIGATION_NATIVE_VERSION,
+  type NativeNavigationContext,
+} from './native-navigation.js';
 import { BUILTIN_API_RULES } from './registry.js';
 import { hasTemplateModelBindings, toExternalClassPropName } from './types-codegen.js';
 
@@ -56,6 +64,7 @@ function lowerMethodStatements(
   propNames: ReadonlySet<string>,
   stateNames: ReadonlySet<string>,
   methodNames: ReadonlySet<string>,
+  native?: NativeNavigationContext,
 ): { statements: t.Statement[]; deps: string[]; hasPropsRef: boolean } {
   const clonedBody = method.body.map((s) => t.cloneNode(s, true));
   const wrapper = t.file(
@@ -147,6 +156,56 @@ function lowerMethodStatements(
           ctx.options.capabilities?.[group] === false
             ? undefined
             : (pluginApiRules?.get(apiName) ?? builtin);
+        if (native && builtin?.adapterTemplate === 'adapters/navigation') {
+          // Only the builtin bridge adapter has known semantics; capability switches, providers
+          // and plugin rules must win over native lowering.
+          const overridden =
+            rule?.support !== 'adapter' ||
+            rule.adapterTemplate !== 'adapters/navigation' ||
+            rule.importFrom !== undefined;
+          const lowered = overridden
+            ? ({
+                kind: 'fallback',
+                reason: 'the capability is disabled or overridden by a provider or plugin',
+              } as const)
+            : p.scope.hasBinding(NAVIGATION_ID)
+              ? ({
+                  kind: 'fallback',
+                  reason: `"${NAVIGATION_ID}" is declared in the method`,
+                } as const)
+              : lowerNativeNavigation(
+                  apiName,
+                  p.node.arguments,
+                  p.parentPath.isExpressionStatement(),
+                  native,
+                );
+          if (lowered.kind !== 'fallback') {
+            const names = adapterImports.get(NATIVE_NAVIGATION_KEY) ?? new Set<string>();
+            for (const name of lowered.imports) names.add(name);
+            adapterImports.set(NATIVE_NAVIGATION_KEY, names);
+            deps.add(NAVIGATION_ID);
+            usedCapabilities.set(apiName, {
+              rule: {
+                name: apiName,
+                support: 'native',
+                capabilities: builtin.capabilities,
+                dependencies: { '@react-navigation/native': REACT_NAVIGATION_NATIVE_VERSION },
+              },
+              count: (usedCapabilities.get(apiName)?.count ?? 0) + 1,
+            });
+            if (lowered.kind === 'statement') p.parentPath.replaceWith(lowered.node);
+            else p.replaceWith(lowered.node);
+            return;
+          }
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.COMPAT_FALLBACK,
+            severity: 'info',
+            message: `${apiName} keeps the navigation adapter under the native strategy: ${lowered.reason}`,
+            span: method.span,
+            feature: 'strategy.compat',
+            blocking: false,
+          });
+        }
         if (!rule || rule.support === 'manual' || rule.support === 'unsupported') {
           const isManual = rule?.support === 'manual';
           ctx.addDiagnostic({
@@ -493,6 +552,8 @@ export async function generateControllerAndIndex(opts: {
   runtimeRelDir: string;
   pluginApiRules?: ReadonlyMap<string, ApiRule>;
   hasSlots: boolean;
+  /** App routes, used by the native strategy to resolve navigation targets. */
+  routes?: readonly RouteIR[];
 }): Promise<ControllerCodegenResult> {
   const { component, ctx, runtimeRelDir, pluginApiRules, hasSlots } = opts;
   const pascal = toPascalCase(component.name);
@@ -550,6 +611,13 @@ export async function generateControllerAndIndex(opts: {
   const propNames = new Set(script.properties.map((p) => p.name));
   const stateNames = new Set(script.state.map((s) => s.name));
   const methodNames = new Set(script.methods.map((m) => m.name));
+  const nativeNavigation: NativeNavigationContext | undefined =
+    ctx.options.strategy === 'native'
+      ? {
+          routes: opts.routes ?? [],
+          reserved: new Set([...propNames, ...stateNames, ...methodNames]),
+        }
+      : undefined;
   const adapterImports = new Map<string, Set<string>>();
   const needsWxmlEventType = { value: false };
   const usesAppContext = { value: false };
@@ -588,6 +656,8 @@ export async function generateControllerAndIndex(opts: {
         propNames,
         stateNames,
         methodNames,
+
+        nativeNavigation,
       );
       if (lowered.hasPropsRef) takesProps = true;
       const params = buildTypedParams(lc.method, 'lifecycle');
@@ -647,6 +717,8 @@ export async function generateControllerAndIndex(opts: {
           propNames,
           stateNames,
           methodNames,
+
+          nativeNavigation,
         );
         if (lowered.hasPropsRef) takesProps = true;
         const param = lc.method.paramNames[0];
@@ -706,6 +778,8 @@ export async function generateControllerAndIndex(opts: {
         propNames,
         stateNames,
         methodNames,
+
+        nativeNavigation,
       );
       if (lowered.hasPropsRef) takesProps = true;
       if (lc.name === 'onLoad' && lc.method.paramNames[0]) {
@@ -760,6 +834,8 @@ export async function generateControllerAndIndex(opts: {
           propNames,
           stateNames,
           methodNames,
+
+          nativeNavigation,
         );
         if (lowered.hasPropsRef) takesProps = true;
         const run = t.arrowFunctionExpression(
@@ -794,14 +870,19 @@ export async function generateControllerAndIndex(opts: {
         ? t.cloneNode(s.initializer.ast, true)
         : t.identifier('undefined');
       const useStateCall = t.callExpression(t.identifier('useState'), [initExpr]);
-      if (
-        s.typeHint &&
-        (s.typeHint === 'unknown[]' || s.typeHint.startsWith('Record<') || s.typeHint === 'null')
-      ) {
-        useStateCall.typeArguments = t.tsTypeParameterInstantiation([
-          t.tsTypeReference(t.identifier(s.typeHint === 'null' ? 'unknown' : s.typeHint)),
-        ]);
-      }
+      // Widen literals whose inferred type would be too narrow (`[]`, `{}`, `null`).
+      const widened =
+        s.typeHint === 'unknown[]'
+          ? t.tsArrayType(t.tsUnknownKeyword())
+          : s.typeHint === 'null'
+            ? t.tsUnknownKeyword()
+            : s.typeHint?.startsWith('Record<')
+              ? t.tsTypeReference(
+                  t.identifier('Record'),
+                  t.tsTypeParameterInstantiation([t.tsStringKeyword(), t.tsUnknownKeyword()]),
+                )
+              : undefined;
+      if (widened) useStateCall.typeArguments = t.tsTypeParameterInstantiation([widened]);
       hookStatements.push(
         t.variableDeclaration('const', [
           t.variableDeclarator(
@@ -827,6 +908,8 @@ export async function generateControllerAndIndex(opts: {
         propNames,
         stateNames,
         methodNames,
+
+        nativeNavigation,
       );
       if (lowered.hasPropsRef) hookTakesProps = true;
       const contractHandler = component.contract.handlers.find((h) => h.name === m.name);
@@ -980,6 +1063,16 @@ export async function generateControllerAndIndex(opts: {
       hookParams.push(pId);
     }
 
+    const navigationStmts = adapterImports.has(NATIVE_NAVIGATION_KEY)
+      ? [
+          t.variableDeclaration('const', [
+            t.variableDeclarator(
+              t.identifier(NAVIGATION_ID),
+              t.callExpression(t.identifier('useNavigation'), []),
+            ),
+          ]),
+        ]
+      : [];
     const bodyStmts = usesAppContext.value
       ? [
           t.variableDeclaration('const', [
@@ -993,7 +1086,11 @@ export async function generateControllerAndIndex(opts: {
       : hookStatements;
 
     const hookFn = t.exportNamedDeclaration(
-      t.functionDeclaration(t.identifier(`use${pascal}`), hookParams, t.blockStatement(bodyStmts)),
+      t.functionDeclaration(
+        t.identifier(`use${pascal}`),
+        hookParams,
+        t.blockStatement([...navigationStmts, ...bodyStmts]),
+      ),
     );
     const hookRaw = generate(t.program([...hookImports, hookFn])).code;
     const hookCode = await formatTypeScript(hookRaw, `use${pascal}.ts`);
@@ -1057,6 +1154,8 @@ export async function generateControllerAndIndex(opts: {
       propNames,
       stateNames,
       methodNames,
+
+      nativeNavigation,
     );
     if (lowered.hasPropsRef) hookTakesProps = true;
     if (obs.method.name.startsWith('__prop_observer_') && obs.targets.length === 1) {
@@ -1104,6 +1203,8 @@ export async function generateControllerAndIndex(opts: {
       propNames,
       stateNames,
       methodNames,
+
+      nativeNavigation,
     );
     if (lowered.hasPropsRef) hookTakesProps = true;
     const params = buildTypedParams(targetMethod, 'lifecycle');
@@ -1197,6 +1298,8 @@ export async function generateControllerAndIndex(opts: {
       propNames,
       stateNames,
       methodNames,
+
+      nativeNavigation,
     );
     if (lowered.hasPropsRef) hookTakesProps = true;
     const contractHandler = component.contract.handlers.find((h) => h.name === m.name);
@@ -1334,6 +1437,16 @@ export async function generateControllerAndIndex(opts: {
     hookParams.push(pId);
   }
 
+  const navigationStmts = adapterImports.has(NATIVE_NAVIGATION_KEY)
+    ? [
+        t.variableDeclaration('const', [
+          t.variableDeclarator(
+            t.identifier(NAVIGATION_ID),
+            t.callExpression(t.identifier('useNavigation'), []),
+          ),
+        ]),
+      ]
+    : [];
   const bodyStmts = usesAppContext.value
     ? [
         t.variableDeclaration('const', [
@@ -1347,7 +1460,11 @@ export async function generateControllerAndIndex(opts: {
     : hookStatements;
 
   const hookFn = t.exportNamedDeclaration(
-    t.functionDeclaration(t.identifier(`use${pascal}`), hookParams, t.blockStatement(bodyStmts)),
+    t.functionDeclaration(
+      t.identifier(`use${pascal}`),
+      hookParams,
+      t.blockStatement([...navigationStmts, ...bodyStmts]),
+    ),
   );
   const hookRaw = generate(t.program([...hookImports, hookFn])).code;
   const hookCode = await formatTypeScript(hookRaw, `use${pascal}.ts`);

@@ -28,7 +28,8 @@
     "test:tarball": "node scripts/test-tarball.mjs",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "lint": "eslint .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "sync:expo": "node scripts/sync-expo-template.mjs"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
@@ -41,6 +42,7 @@
     "rolldown": "1.5.0",
     "typescript": "6.0.3",
     "typescript-eslint": "8.76.0",
-    "vitest": "5.1.2"
+    "vitest": "5.1.2",
+    "create-expo-app": "5.0.0"
   }
 }

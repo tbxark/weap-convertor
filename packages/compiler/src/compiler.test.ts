@@ -131,7 +131,7 @@ describe('@weapp-convertor/compiler', () => {
       'wxs/fmt.wxs': `function upper(s) { return s; } module.exports = { upper: upper };`,
     });
 
-    const res = await compileProject({ root: 'demo-app', fs }, { mode: 'strict', profile: 'expo' });
+    const res = await compileProject({ root: 'demo-app', fs }, { mode: 'strict' });
     expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
     expect(res.status).toBe('success');
     expect(res.diagnostics).toHaveLength(0);
@@ -416,7 +416,7 @@ describe('@weapp-convertor/compiler', () => {
       });`,
     });
 
-    const res = await compileProject({ root: '.', fs }, { migration: 'project', profile: 'expo' });
+    const res = await compileProject({ root: '.', fs }, { migration: 'project' });
     expect(res.diagnostics.filter((d) => d.blocking).map((d) => d.feature)).toEqual([
       'config.externalComponent',
     ]);
@@ -647,7 +647,6 @@ describe('@weapp-convertor/compiler', () => {
       { root: 'native-app', fs },
       {
         mode: 'strict',
-        profile: 'expo',
       },
     );
 
@@ -657,7 +656,7 @@ describe('@weapp-convertor/compiler', () => {
       '@react-native-community/slider': '5.2.1',
       '@react-native-picker/picker': '2.11.4',
       'expo-location': '~58.0.24',
-      'react-native-mmkv': '^3.2.0',
+      'expo-sqlite': '~58.0.19',
     });
     // Unused native packages (like expo-clipboard, expo-image-picker, netinfo) must NOT be injected
     expect(res.manifest.dependencies['expo-clipboard']).toBeUndefined();

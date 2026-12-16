@@ -2,9 +2,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { renderReport } from '@weapp-convertor/compiler';
 import {
+  DiagnosticCodes,
   isWindowsReservedName,
   sha256,
+  stableStringify,
   VfsSecurityError,
+  type CompilationManifest,
   type ManifestFileRecord,
   type CompileResult,
 } from '@weapp-convertor/core';
@@ -41,20 +44,32 @@ async function canonicalPath(candidate: string): Promise<string> {
   }
 }
 
+const stageName = '.weapp-convertor-write';
+
 function isCustom(name: string): boolean {
   return /^src\/custom(?:\/|$)/i.test(name);
 }
 
 // Apply the same rules to current files, the previous manifest and stale files.
-async function inspectFile(root: string, name: string): Promise<boolean> {
+function validateOutputPath(name: string): string[] {
   const parts = name.split('/');
   if (
     /[\\:\0]/.test(name) ||
     isWindowsReservedName(name) ||
+    parts[0]?.toLowerCase() === stageName ||
     parts.some((part) => !part || part === '.' || part === '..' || /[. ]$/.test(part))
   ) {
     throw new VfsSecurityError('Unsafe output path: ' + name);
   }
+  return parts;
+}
+
+async function inspectPath(
+  root: string,
+  name: string,
+  kind: 'file' | 'directory' = 'file',
+): Promise<boolean> {
+  const parts = validateOutputPath(name);
   let current = root;
   for (const [index, part] of parts.entries()) {
     current = path.join(current, part);
@@ -63,7 +78,7 @@ async function inspectFile(root: string, name: string): Promise<boolean> {
       throw error;
     });
     if (!stat) return false;
-    if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) {
+    if (index === parts.length - 1 && kind === 'file' ? !stat.isFile() : !stat.isDirectory()) {
       throw new VfsSecurityError('Symlink or invalid file type in output path: ' + name);
     }
   }
@@ -72,26 +87,89 @@ async function inspectFile(root: string, name: string): Promise<boolean> {
 
 const manifestPath = 'migration/manifest.json';
 
-async function previousFiles(root: string): Promise<Map<string, ManifestFileRecord>> {
-  const hashes = new Map<string, ManifestFileRecord>();
-  if (!(await inspectFile(root, manifestPath))) return hashes;
-  const text = await fs.readFile(path.join(root, manifestPath), 'utf8');
-  let records: ManifestFileRecord[];
-  try {
-    records = JSON.parse(text)?.generatedFiles;
-  } catch {
-    return hashes;
+export class OutputScopeError extends Error {
+  readonly code = DiagnosticCodes.OUTPUT_SCOPE_MISMATCH;
+  constructor(reason: string) {
+    super(reason + '. Use a new output directory (-o).');
+    this.name = 'OutputScopeError';
   }
-  if (!Array.isArray(records)) return hashes;
-  for (const rec of records) {
+}
+
+async function readOutputManifest(root: string): Promise<string | undefined> {
+  if (await inspectPath(root, 'migration/workspace', 'directory')) {
+    throw new OutputScopeError('Cannot compile into an initialized migration workspace');
+  }
+  if (await inspectPath(root, manifestPath))
+    return fs.readFile(path.join(root, manifestPath), 'utf8');
+  // A missing ownership record must not turn an existing conversion into a fresh one.
+  if (
+    (await inspectPath(root, 'package.json')) ||
+    (await inspectPath(root, 'src/generated', 'directory')) ||
+    (await inspectPath(root, 'migration/report.json')) ||
+    (await inspectPath(root, 'migration/report.md'))
+  ) {
+    throw new OutputScopeError('Existing project has no migration manifest');
+  }
+  return undefined;
+}
+
+function previousFiles(
+  text: string | undefined,
+  current: CompilationManifest,
+  inputPathHash: string | undefined,
+): Map<string, ManifestFileRecord> {
+  const hashes = new Map<string, ManifestFileRecord>();
+  if (text === undefined) return hashes;
+  let previous: CompilationManifest & { inputPathHash?: string };
+  try {
+    previous = JSON.parse(text);
+  } catch {
+    throw new OutputScopeError('Invalid output manifest');
+  }
+  if (!Array.isArray(previous?.generatedFiles))
+    throw new OutputScopeError('Invalid output manifest');
+  for (const rec of previous.generatedFiles) {
     if (
-      rec?.ownership === 'generated' &&
-      typeof rec.path === 'string' &&
-      typeof rec.sha256 === 'string' &&
-      !isCustom(rec.path)
+      !rec ||
+      typeof rec.path !== 'string' ||
+      typeof rec.sha256 !== 'string' ||
+      !['generated', 'custom-seed'].includes(rec.ownership)
     ) {
-      hashes.set(rec.path, rec);
+      throw new OutputScopeError('Invalid output file record');
     }
+    validateOutputPath(rec.path);
+    if (rec.ownership === 'generated' && !isCustom(rec.path)) hashes.set(rec.path, rec);
+  }
+  if (
+    previous.schemaVersion !== 2 ||
+    !previous.inputPathHash ||
+    !previous.entry ||
+    !inputPathHash ||
+    !current.entry
+  ) {
+    throw new OutputScopeError('Cannot verify the migration scope of this output');
+  }
+  if (previous.inputPathHash !== inputPathHash) {
+    throw new OutputScopeError('Output belongs to a different input path');
+  }
+  // A convert candidate is owned by one unit and one delivery form.
+  if (stableStringify(previous.unit ?? null) !== stableStringify(current.unit ?? null)) {
+    const label = (unit: CompilationManifest['unit']) =>
+      unit
+        ? `${unit.id} (emit ${unit.emit}, deps ${unit.deps}${unit.part ? ', part ' + unit.part : ''})`
+        : 'a whole compilation';
+    throw new OutputScopeError(
+      `Output scope mismatch: expected ${label(previous.unit)}, received ${label(current.unit)}`,
+    );
+  }
+  if (
+    previous.entry !== current.entry ||
+    previous.migration !== current.migration ||
+    previous.target !== current.target
+  ) {
+    throw new OutputScopeError(
+      `Output scope mismatch: expected ${previous.migration} ${previous.entry} (${previous.target}), received ${current.migration} ${current.entry} (${current.target})`,
+    );
   }
   return hashes;
 }
@@ -115,12 +193,13 @@ export function reportWithConflicts(report: CompileResult['report'], conflicts: 
   };
 }
 export async function writeResult(
-  result: CompileResult,
+  result: CompileResult & { inputPathHash?: string },
   outputDir: string,
   options: WriteResultOptions = {},
 ): Promise<WriteSummary> {
   if (result.status === 'failed') throw new Error('Cannot write a failed compilation');
   const root = await canonicalPath(path.resolve(outputDir));
+  let inputPathHash = result.inputPathHash;
   if (options.inputRoot) {
     const input = await canonicalPath(path.resolve(options.inputRoot));
     if (contains(input, root) || contains(root, input)) {
@@ -128,6 +207,7 @@ export async function writeResult(
         'Output directory "' + root + '" must not overlap input directory "' + input + '"',
       );
     }
+    inputPathHash ??= sha256(input);
   }
 
   const summary: WriteSummary = {
@@ -139,7 +219,8 @@ export async function writeResult(
     conflicts: [],
     orphaned: [],
   };
-  const previous = await previousFiles(root);
+  const baseline = await readOutputManifest(root);
+  const previous = previousFiles(baseline, result.manifest, inputPathHash);
   const pending: CompileResult['files'] = [];
   const names = new Set(result.files.map((file) => file.path));
   const keyFor = (name: string) => name.normalize('NFC').toLowerCase();
@@ -151,12 +232,12 @@ export async function writeResult(
   }
   const retained: ManifestFileRecord[] = [];
   for (const [name, rec] of previous) {
-    if (names.has(name) || !(await inspectFile(root, name))) continue;
+    if (names.has(name) || !(await inspectPath(root, name))) continue;
     // A case-only rename can refer to the same file on a case-insensitive volume.
     const replacement = keys.get(keyFor(name));
     if (
       replacement &&
-      (await inspectFile(root, replacement)) &&
+      (await inspectPath(root, replacement)) &&
       (await fs.realpath(path.join(root, name))) ===
         (await fs.realpath(path.join(root, replacement)))
     ) {
@@ -194,15 +275,22 @@ export async function writeResult(
         ...output,
         content:
           JSON.stringify(
-            { ...result.manifest, generatedFiles: [...records.values(), ...retained] },
+            {
+              ...result.manifest,
+              inputPathHash,
+              generatedFiles: [...records.values(), ...retained],
+            },
             null,
             2,
           ) + '\n',
       };
-    if (await inspectFile(root, name)) {
+    if (await inspectPath(root, name)) {
       if (isCustom(name)) {
         summary.skippedCustom.push(name);
         continue;
+      }
+      if (baseline === undefined) {
+        throw new OutputScopeError('Unowned output file already exists: ' + name);
       }
       const current = sha256(await fs.readFile(path.join(root, name)));
       if (current === sha256(file.content)) continue;
@@ -223,7 +311,7 @@ export async function writeResult(
           summary.conflicts.push(name);
           if (keys.has(keyFor(candidate)))
             throw new VfsSecurityError('Reserved conflict path: ' + candidate);
-          if (await inspectFile(root, candidate)) {
+          if (await inspectPath(root, candidate)) {
             const old = await fs.readFile(path.join(root, candidate));
             if (sha256(old) === sha256(file.content)) continue;
             backups.add(candidate);
@@ -244,8 +332,22 @@ export async function writeResult(
   if (options.dryRun || (!pending.length && !summary.deletedStale.length)) return summary;
 
   await fs.mkdir(root, { recursive: true });
-  const stage = await fs.mkdtemp(path.join(root, '.weapp-convertor-'));
+  // The staging directory also serializes commits from independent CLI processes.
+  const stage = path.join(root, stageName);
   try {
+    await fs.mkdir(stage);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error('Output is locked by another or interrupted write: ' + stage, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+  try {
+    if ((await readOutputManifest(root)) !== baseline) {
+      throw new OutputScopeError('Output manifest changed during compilation');
+    }
     for (const file of pending) {
       const staged = path.join(stage, file.path);
       await fs.mkdir(path.dirname(staged), { recursive: true });

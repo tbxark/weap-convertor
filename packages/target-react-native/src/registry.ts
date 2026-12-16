@@ -1,3 +1,4 @@
+import { getRuntimeTemplate } from '@weapp-convertor/runtime';
 import type { ApiRule, ComponentRule } from '@weapp-convertor/core';
 
 export const BUILTIN_COMPONENT_RULES: Record<string, ComponentRule> = {
@@ -340,7 +341,7 @@ export const BUILTIN_API_RULES: Record<string, ApiRule> = {
     name: 'wx.setStorage',
     support: 'adapter',
     capabilities: ['storage.async'],
-    dependencies: { '@react-native-async-storage/async-storage': '^2.1.0' },
+    dependencies: getRuntimeTemplate('adapters/storage').dependencies,
     adapterTemplate: 'adapters/storage',
     helperCall: 'wxSetStorage',
   },
@@ -348,7 +349,7 @@ export const BUILTIN_API_RULES: Record<string, ApiRule> = {
     name: 'wx.getStorage',
     support: 'adapter',
     capabilities: ['storage.async'],
-    dependencies: { '@react-native-async-storage/async-storage': '^2.1.0' },
+    dependencies: getRuntimeTemplate('adapters/storage').dependencies,
     adapterTemplate: 'adapters/storage',
     helperCall: 'wxGetStorage',
   },
@@ -356,7 +357,7 @@ export const BUILTIN_API_RULES: Record<string, ApiRule> = {
     name: 'wx.removeStorage',
     support: 'adapter',
     capabilities: ['storage.async'],
-    dependencies: { '@react-native-async-storage/async-storage': '^2.1.0' },
+    dependencies: getRuntimeTemplate('adapters/storage').dependencies,
     adapterTemplate: 'adapters/storage',
     helperCall: 'wxRemoveStorage',
   },
@@ -479,20 +480,6 @@ export const BUILTIN_API_RULES: Record<string, ApiRule> = {
     dependencies: {},
     adapterTemplate: 'adapters/system',
     helperCall: 'wxGetAppBaseInfo',
-  },
-  'wx.getStorageSync': {
-    name: 'wx.getStorageSync',
-    support: 'manual',
-    capabilities: ['storage.sync'],
-    dependencies: {},
-    note: 'Synchronous storage requires an explicit sync provider (e.g. MMKV); AsyncStorage is async',
-  },
-  'wx.setStorageSync': {
-    name: 'wx.setStorageSync',
-    support: 'manual',
-    capabilities: ['storage.sync'],
-    dependencies: {},
-    note: 'Synchronous storage requires an explicit sync provider (e.g. MMKV); AsyncStorage is async',
   },
   'wx.login': {
     name: 'wx.login',

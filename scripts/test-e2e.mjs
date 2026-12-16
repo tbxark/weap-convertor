@@ -4,6 +4,7 @@ import { rolldown } from 'rolldown';
 import path from 'node:path';
 import os from 'node:os';
 import { promisify } from 'node:util';
+import { runHostIntegration } from './e2e-hosts.mjs';
 
 const execFileAsync = promisify(execFile);
 const ROOT = process.cwd();
@@ -92,16 +93,7 @@ async function verifyHeadlessBundle(outDir) {
   const bundle = await rolldown({
     input: path.join(outDir, pkg.main),
     external: (id) =>
-      Object.keys(pkg.dependencies).some((dep) => id === dep || id.startsWith(dep + '/')) ||
-      id === 'expo' ||
-      id === 'expo-file-system/legacy' ||
-      id === 'react-native-fs' ||
-      id === 'react' ||
-      id.startsWith('react/') ||
-      id === 'react-native' ||
-      id.startsWith('@react-navigation/') ||
-      id === 'react-native-safe-area-context' ||
-      id === 'react-native-screens',
+      Object.keys(pkg.dependencies).some((dep) => id === dep || id.startsWith(dep + '/')),
     plugins: [assetStubPlugin],
   });
   try {
@@ -114,7 +106,7 @@ async function verifyHeadlessBundle(outDir) {
   }
 }
 
-async function runRnTypecheckCompile(sourceDir, outDir, profile = 'expo') {
+async function runRnTypecheckCompile(sourceDir, outDir, extraArgs = []) {
   await fs.rm(outDir, { recursive: true, force: true });
   const { stdout } = await execFileAsync(
     process.execPath,
@@ -124,12 +116,11 @@ async function runRnTypecheckCompile(sourceDir, outDir, profile = 'expo') {
       sourceDir,
       '--migration',
       'project',
-      '--profile',
-      profile,
       '-o',
       outDir,
       '--format',
       'json',
+      ...extraArgs,
     ],
     { cwd: ROOT },
   ).catch((err) => {
@@ -152,15 +143,20 @@ async function runRnTypecheckCompile(sourceDir, outDir, profile = 'expo') {
   }
 
   if (sourceDir === SPEC_SRC) {
+    const { dependencies } = JSON.parse(
+      await fs.readFile(path.join(outDir, 'package.json'), 'utf8'),
+    );
     for (const dep of [
+      'expo-sqlite',
+      'expo-clipboard',
+      'expo-image-picker',
+      'expo-location',
+      'expo-file-system',
       'react-native-gesture-handler',
       'react-native-reanimated',
       'react-native-worklets',
     ]) {
-      if (
-        !JSON.parse(await fs.readFile(path.join(outDir, 'package.json'), 'utf8')).dependencies[dep]
-      )
-        throw new Error('Missing ' + dep);
+      if (!dependencies[dep]) throw new Error('Missing ' + dep);
     }
   }
   // Symlink examples/react-native/node_modules so real tsc typechecks against RN + React 19 + React Navigation 7
@@ -171,13 +167,6 @@ async function runRnTypecheckCompile(sourceDir, outDir, profile = 'expo') {
   );
 
   try {
-    // The harness installs React Native and React Navigation. Expo is external to the headless bundle.
-    if (profile === 'expo') {
-      await fs.writeFile(
-        path.join(outDir, 'src/custom/expo.d.ts'),
-        "declare module 'expo' { export function registerRootComponent(app: import('react').ComponentType): void; }",
-      );
-    }
     await verifyBundleImports(outDir);
     await verifyHeadlessBundle(outDir);
     await execFileAsync(TSC_BIN, ['--noEmit', '-p', path.join(outDir, 'tsconfig.json')], {
@@ -188,9 +177,51 @@ async function runRnTypecheckCompile(sourceDir, outDir, profile = 'expo') {
   }
 }
 
+// A page candidate converted with its local dependencies must typecheck on its own.
+async function runCandidateTypecheck(root, page, outDir, expected = 'success') {
+  // A partial conversion exits with 1 but still writes the candidate.
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [CLI_BIN, 'convert', 'page', page, '--root', root, '--deps', 'include', '-o', outDir],
+    { cwd: ROOT },
+  ).catch((error) => (error.code === 1 ? error : Promise.reject(error)));
+  if (
+    !stdout.includes('Status: ' + expected) ||
+    /validate\.imports|Unresolved generated import/.test(stdout)
+  )
+    throw new Error('Candidate conversion failed:\n' + stdout);
+  await fs.writeFile(
+    path.join(outDir, 'tsconfig.json'),
+    JSON.stringify({ extends: 'expo/tsconfig.base', compilerOptions: { strict: true } }),
+  );
+  await fs.symlink(
+    path.join(ROOT, 'examples/react-native/node_modules'),
+    path.join(outDir, 'node_modules'),
+    'dir',
+  );
+  try {
+    await execFileAsync(TSC_BIN, ['--noEmit', '-p', path.join(outDir, 'tsconfig.json')], {
+      cwd: outDir,
+    });
+  } catch (error) {
+    throw new Error(
+      'Candidate typecheck failed for ' + page + ':\n' + (error.stdout || error.message),
+      { cause: error },
+    );
+  } finally {
+    await fs.rm(outDir, { recursive: true, force: true });
+  }
+}
+
 try {
+  await runHostIntegration({ ROOT, CLI_BIN, TSC_BIN, MP_EXAMPLE, TEMP });
   await runRnTypecheckCompile(MP_EXAMPLE, RN_OUT);
-  await runRnTypecheckCompile(MP_EXAMPLE, RN_OUT, 'bare');
+  // Native and compat units share one navigator: native pages dispatch to the same route names.
+  await runRnTypecheckCompile(MP_EXAMPLE, path.join(TEMP, 'generated-native'), [
+    '--strategy',
+    'native',
+  ]);
+  await runCandidateTypecheck(MP_EXAMPLE, 'pages/home/index', path.join(TEMP, 'home-candidate'));
 
   // Second E2E fixture exercising WXML/Config/Component/WXS spec features under strict RN TypeScript
 
@@ -299,6 +330,14 @@ try {
       },
       methods: {
         play(){const a=wx.createAnimation({duration:320});a.opacity(1).translateY(8).step().rotate(45).step();this.setData({motion:a.export()});},\n        drag(e){'worklet';this.setData({x:e.touches[0].clientX,y:e.touches[0].clientY});},
+        locate(){
+          wx.setStorageSync('draft',1);wx.getStorage({key:'draft'});
+          wx.getLocation({});
+          wx.chooseImage({});
+          wx.setClipboardData({data:'test'});
+          wx.getFileSystemManager();
+          const dir=wx.env.USER_DATA_PATH;
+        },
         async onLoad() { await Promise.resolve(); this.setData({count:nextValue(getApp().getCount())+require("../../utils/tax").value}); },
         onShow(){},onHide(){},onReady(){},
         onPullDownRefresh() {},
@@ -313,17 +352,16 @@ try {
   );
 
   await runRnTypecheckCompile(SPEC_SRC, SPEC_OUT);
-  const home = path.join(SPEC_SRC, 'pages/home/index.js');
-  await fs.writeFile(
-    home,
-    (await fs.readFile(home, 'utf8')).replace(
-      'async onLoad',
-      'locate(){wx.getLocation({});wx.chooseImage({});wx.setClipboardData({data:"test"});wx.getFileSystemManager(); const dir=wx.env.USER_DATA_PATH;},async onLoad',
-    ),
+  await runCandidateTypecheck(
+    SPEC_SRC,
+    'pages/home/index',
+    path.join(TEMP, 'spec-candidate'),
+    'partial',
   );
-  await runRnTypecheckCompile(SPEC_SRC, SPEC_OUT, 'bare');
 } finally {
   await fs.rm(TEMP, { recursive: true, force: true });
 }
 
-console.log('E2E passed: compiled projects generated and passed strict RN TypeScript typecheck.');
+console.log(
+  'E2E passed: compiled projects, page candidates and Expo/existing host integrations passed strict RN TypeScript typecheck.',
+);

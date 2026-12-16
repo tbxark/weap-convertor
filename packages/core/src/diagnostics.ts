@@ -15,6 +15,8 @@ export interface Diagnostic {
   related?: DiagnosticRelated[];
   suggestion?: string;
   feature?: string;
+  /** Valid choices when an input or `--part` is ambiguous. */
+  options?: string[];
   blocking: boolean;
 }
 
@@ -59,6 +61,9 @@ export const DiagnosticCodes = {
   DYNAMIC_ASSET: 'MP5003',
   INVALID_CONFIG: 'MP5004',
   CIRCULAR_DEPENDENCY: 'MP5005',
+  AMBIGUOUS_INPUT: 'MP5006',
+  UNREGISTERED_ROUTE: 'MP5007',
+  COMPAT_FALLBACK: 'MP5008',
 
   // WXS
   WXS_UNSUPPORTED_SYNTAX: 'MP6001',
@@ -68,6 +73,12 @@ export const DiagnosticCodes = {
   PATH_ESCAPE: 'MP7001',
   MANUAL_FILE_CONFLICT: 'MP7002',
   OUTPUT_TYPECHECK_FAILED: 'MP7003',
+  OUTPUT_SCOPE_MISMATCH: 'MP7004',
+  FRAGMENT_PART_REQUIRED: 'MP7005',
+  WORKSPACE_STATE: 'MP7006',
+  STALE_CANDIDATE: 'MP7007',
+  INCOMPLETE_MAPPING: 'MP7008',
+  BASELINE_UNAVAILABLE: 'MP7009',
 
   // Internal
   INTERNAL_INVARIANT: 'MP9001',

@@ -4,3 +4,4 @@ export * from './report.js';
 export * from './validator.js';
 export * from './orchestrator.js';
 export { MemoryVirtualFileSystem } from '@weapp-convertor/core';
+export * from './convert.js';

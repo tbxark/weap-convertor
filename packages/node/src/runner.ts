@@ -5,6 +5,7 @@ import { watch } from 'chokidar';
 import {
   hasBlockingDiagnostics,
   normalizePosixPath,
+  sha256,
   type CompileOptions,
   type CompileResult,
 } from '@weapp-convertor/core';
@@ -15,8 +16,17 @@ import { writeResult, type WriteResultOptions, type WriteSummary } from './write
 export async function compileDirectory(
   inputPath: string,
   partialOptions: Partial<CompileOptions> = {},
-): Promise<CompileResult> {
+): Promise<CompileResult & { inputPathHash: string }> {
   const absInput = path.resolve(inputPath);
+  // Keep machine-specific identity out of portable compilation artifacts.
+  const inputPathHash = sha256(await fs.realpath(absInput));
+  return { ...(await compileInput(absInput, partialOptions)), inputPathHash };
+}
+
+async function compileInput(
+  absInput: string,
+  partialOptions: Partial<CompileOptions>,
+): Promise<CompileResult> {
   const stat = await fs.stat(absInput);
 
   const mode = partialOptions.migration ?? (stat.isFile() ? 'view' : 'project');
@@ -37,10 +47,10 @@ export async function compileDirectory(
       .filter((f) => f.isFile() && /\.wxml$/i.test(f.name))
       .map((f) => f.name);
     const entry = files.includes('index.wxml') ? 'index.wxml' : files[0];
-    if (!entry) throw new Error('No .wxml file found in component directory "' + inputPath + '"');
+    if (!entry) throw new Error('No .wxml file found in component directory "' + absInput + '"');
     if (entry !== 'index.wxml' && files.length > 1) {
       throw new Error(
-        'Multiple .wxml files in "' + inputPath + '". Specify the component file explicitly',
+        'Multiple .wxml files in "' + absInput + '". Specify the component file explicitly',
       );
     }
     return compileEntry(vfs, entry, path.basename(absInput), {

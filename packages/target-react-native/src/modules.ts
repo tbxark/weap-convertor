@@ -25,7 +25,7 @@ const storePath = 'src/generated/app/appStore.ts';
 const modulePath = (file: string) => 'src/generated/modules/' + file.replace(/\.[jt]s$/, '.ts');
 
 export async function emitModules(
-  { project, ctx, apiRules, units }: TargetEmitProjectContext,
+  { project, ctx, apiRules, units, moduleEntries = [] }: TargetEmitProjectContext,
   files: GeneratedFile[],
   templates: Set<RuntimeTemplateId>,
   caps: Map<string, TargetApiCapability>,
@@ -378,6 +378,10 @@ export async function emitModules(
       );
     ast.program.body.unshift(...prelude);
     return generate(ast).code;
+  }
+  for (const entry of moduleEntries) {
+    const name = entry.split('/').at(-1)!;
+    await resolve(entry, modulePath(entry), './' + name);
   }
   const script = project.appScript;
   let store = 'export const appStore = {globalData:{}};';

@@ -72,13 +72,14 @@ async function main() {
     await fs.writeFile(
       path.join(installDir, 'consumer.ts'),
       [
-        "import {compile} from 'weapp-convertor';",
+        "import {compile,convertUnit} from 'weapp-convertor';",
         "import {verifyProject} from 'weapp-convertor/node';",
         "import {compileZip} from 'weapp-convertor/browser';",
         "import {definePlugin} from 'weapp-convertor/plugin';",
         "import {reactNativeTarget} from 'weapp-convertor/react-native';",
         "definePlugin({name:'demo',apiVersion:2,setup(api){api.registerTarget(reactNativeTarget)}});",
-        'void [compile,verifyProject,compileZip];',
+        "import {convertPath,initWorkspace,Workspace} from 'weapp-convertor/node';",
+        'void [compile,convertUnit,convertPath,initWorkspace,Workspace,verifyProject,compileZip];',
       ].join('\n'),
     );
     await execFileAsync(
@@ -125,8 +126,6 @@ async function main() {
         MP_EXAMPLE,
         '--migration',
         'project',
-        '--profile',
-        'expo',
         '-o',
         compiledOut,
         '--format',
@@ -139,7 +138,51 @@ async function main() {
     await fs.stat(path.join(compiledOut, 'App.tsx'));
     await fs.stat(path.join(compiledOut, 'migration/manifest.json'));
 
-    // 4. --native flag check
+    // 4. A single page converts into its own candidate without the rest of the project.
+    const pageOut = path.join(tmpRoot, 'home-candidate');
+    const { stdout: convertOut } = await execFileAsync(
+      process.execPath,
+      [
+        binJs,
+        'convert',
+        'page',
+        'pages/home/index',
+        '--root',
+        MP_EXAMPLE,
+        '-o',
+        pageOut,
+        '--format',
+        'json',
+      ],
+      { cwd: installDir },
+    );
+    const convertJson = JSON.parse(convertOut);
+    assert.equal(convertJson.schemaVersion, 1);
+    assert.equal(convertJson.status, 'success');
+    assert.equal(convertJson.unit.id, 'page:pages/home/index');
+    await fs.stat(path.join(pageOut, 'src/generated/screens/PagesHomeIndex/index.tsx'));
+    await assert.rejects(fs.stat(path.join(pageOut, 'src/generated/screens/PagesDetailIndex')));
+
+    // 5. A workspace stores candidates beside a new Expo host without writing host sources.
+    const hostDir = path.join(tmpRoot, 'host');
+    const cli = async (...args) =>
+      JSON.parse(
+        (
+          await execFileAsync(process.execPath, [binJs, ...args, '--format', 'json'], {
+            cwd: installDir,
+          })
+        ).stdout,
+      );
+    assert.equal((await cli('init', MP_EXAMPLE, '-o', hostDir, '--host', 'expo')).created, true);
+    await fs.stat(path.join(hostDir, 'App.tsx'));
+    const wsConvert = await cli('convert', 'page', 'pages/home/index', '--workspace', hostDir);
+    assert.match(wsConvert.candidate.id, /^c[0-9a-f]{16}$/);
+    await fs.stat(path.join(hostDir, 'src/navigation/screens.tsx'));
+    await assert.rejects(fs.stat(path.join(hostDir, 'src/generated')));
+    const wsStatus = await cli('status', '--workspace', hostDir);
+    assert.equal(wsStatus.units[0].progress, 'generated');
+
+    // 6. Only the required native provider should be included.
     await fs.mkdir(path.join(nativeSrc, 'pages/index'), { recursive: true });
     await fs.writeFile(
       path.join(nativeSrc, 'app.json'),
@@ -155,19 +198,7 @@ async function main() {
     );
     const { stdout: nativeJsonOut } = await execFileAsync(
       process.execPath,
-      [
-        binJs,
-        'compile',
-        nativeSrc,
-        '--migration',
-        'project',
-        '--profile',
-        'expo',
-        '-o',
-        nativeOut,
-        '--format',
-        'json',
-      ],
+      [binJs, 'compile', nativeSrc, '--migration', 'project', '-o', nativeOut, '--format', 'json'],
       { cwd: installDir },
     );
     const nativeResult = JSON.parse(nativeJsonOut);
@@ -177,7 +208,7 @@ async function main() {
     assert.equal(nativeResult.manifest.dependencies['@react-native-picker/picker'], undefined);
 
     console.log(
-      `Tarball smoke test passed (${tgzName}): --version, API import, inspect, compile and native providers verified in isolated clean-room.`,
+      `Tarball smoke test passed (${tgzName}): --version, API import, inspect, compile, convert, workspace and native providers verified in isolated clean-room.`,
     );
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });

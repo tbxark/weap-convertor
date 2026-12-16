@@ -6,9 +6,9 @@ export const MigrationModeSchema = z.enum(['view', 'component', 'project']);
 export const StrictnessSchema = z.enum(['strict', 'best-effort']);
 export const StateModeSchema = z.enum(['auto', 'hooks', 'store']);
 export const TargetPlatformSchema = z.string().min(1);
-export const TargetProfileSchema = z.enum(['expo', 'bare', 'integration']);
 export const RpxModeSchema = z.enum(['responsive', 'fixed', 'prop']);
 export const EventModeSchema = z.enum(['wxml-subset', 'native']);
+export const StrategySchema = z.enum(['compat', 'native']);
 
 export const StylesConfigSchema = z
   .object({
@@ -32,12 +32,12 @@ export const ConfigFileSchema = z
     mode: StrictnessSchema.optional(),
     stateMode: StateModeSchema.optional(),
     target: TargetPlatformSchema.optional(),
-    profile: TargetProfileSchema.optional(),
     designWidth: z.number().positive().finite().optional(),
     rpxMode: RpxModeSchema.optional(),
     fixedWidth: z.number().positive().finite().optional(),
     pxScale: z.number().positive().finite().optional(),
     eventMode: EventModeSchema.optional(),
+    strategy: StrategySchema.optional(),
     emitIR: z.boolean().optional(),
     emitSourceMaps: z.boolean().optional(),
     capabilities: z
@@ -79,6 +79,7 @@ export const DEFAULT_COMPILE_OPTIONS: Omit<
   | 'signal'
   | 'resolveAlias'
   | 'miniprogramRoot'
+  | 'strategy'
 > & {
   ignore: string[];
   emitIR: boolean;
@@ -88,7 +89,6 @@ export const DEFAULT_COMPILE_OPTIONS: Omit<
   mode: 'best-effort',
   stateMode: 'auto',
   target: 'react-native',
-  profile: 'expo',
   designWidth: 750,
   rpxMode: 'responsive',
   pxScale: 1,

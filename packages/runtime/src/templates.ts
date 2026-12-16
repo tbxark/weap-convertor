@@ -1,3 +1,4 @@
+import { expoModules } from './expo-template.js';
 export type RuntimeTemplateId =
   | 'path'
   | 'state'
@@ -11,7 +12,6 @@ export type RuntimeTemplateId =
   | 'adapters/request'
   | 'adapters/transfer'
   | 'adapters/storage'
-  | 'adapters/storage-sync'
   | 'adapters/clipboard'
   | 'adapters/location'
   | 'adapters/media'
@@ -616,37 +616,6 @@ export function wxUploadFile(o:WxUploadFileOptions){
 }
 ` + TRANSFER_API;
 
-const BARE_TRANSFER_TS =
-  `import * as FS from 'react-native-fs';
-export const USER_DATA_PATH=FS.DocumentDirectoryPath;
-const cacheRoot=FS.CachesDirectoryPath;
-const read=FS.readFile,write=FS.writeFile,move=FS.moveFile,copy=FS.copyFile,list=FS.readdir,remove=FS.unlink;
-const mkdir=(path:string,_recursive:boolean)=>FS.mkdir(path);
-async function stat(path:string){
- const info=await FS.stat(path);
- return {size:Number(info.size),isDirectory:()=>info.isDirectory(),isFile:()=>info.isFile()};
-}
-export function wxDownloadFile(o:WxDownloadFileOptions){
- return start('downloadFile',o,async(b,signal)=>{
-  const path=privatePath(o.filePath??temporary());
-  const job=FS.downloadFile({fromUrl:o.url,toFile:path,headers:o.header,begin:r=>b.emitHeaders(r.headers),
-    progress:p=>b.emitProgress({totalBytesWritten:p.bytesWritten,totalBytesExpectedToWrite:p.contentLength,progress:progress(p.bytesWritten,p.contentLength)})});
-  signal.addEventListener('abort',()=>FS.stopDownload(job.jobId),{once:true});
-  const result=await job.promise;
-  return {statusCode:result.statusCode,tempFilePath:path,...(o.filePath?{filePath:path}:{})};
- });
-}
-export function wxUploadFile(o:WxUploadFileOptions){
- return start('uploadFile',o,async(b,signal)=>{
-  const job=FS.uploadFiles({toUrl:o.url,fields:o.formData,headers:o.header,files:[{name:o.name,filename:o.fileName??o.filePath.split('/').pop()??'file',filepath:o.filePath,filetype:o.mimeType??'application/octet-stream'}],
-   progress:p=>b.emitProgress({totalBytesSent:p.totalBytesSent,totalBytesExpectedToSend:p.totalBytesExpectedToSend,progress:progress(p.totalBytesSent,p.totalBytesExpectedToSend)})});
-  signal.addEventListener('abort',()=>FS.stopUpload(job.jobId),{once:true});
-  const result=await job.promise;
-  return {statusCode:result.statusCode,data:result.body};
- });
-}
-` + TRANSFER_API;
-
 const COMPONENTS_CONTROLS_TSX = `import {
   createContext,
   useCallback,
@@ -1165,20 +1134,7 @@ export function wxRequest<T = unknown>(options: WxRequestOptions<T>): WxRequestT
 }
 `;
 
-const ADAPTER_STORAGE_TS = `import AsyncStorage from '@react-native-async-storage/async-storage';
-
-export interface AsyncStorageLike {
-  getItem(key: string): Promise<string | null>;
-  setItem(key: string, value: string): Promise<void>;
-  removeItem(key: string): Promise<void>;
-  clear?(): Promise<void>;
-}
-
-let storageProvider: AsyncStorageLike = AsyncStorage;
-
-export function configureStorageProvider(provider: AsyncStorageLike): void {
-  storageProvider = provider;
-}
+const ADAPTER_STORAGE_TS = `import Storage from 'expo-sqlite/kv-store';
 
 export async function wxSetStorage(options: {
   key: string;
@@ -1190,7 +1146,7 @@ export async function wxSetStorage(options: {
   let ok = false;
   let failErr: { errMsg: string } | null = null;
   try {
-    await storageProvider.setItem(options.key, JSON.stringify(options.data));
+    await Storage.setItem(options.key, JSON.stringify(options.data));
     ok = true;
   } catch (err) {
     failErr = { errMsg: \`setStorage:fail \${err instanceof Error ? err.message : String(err)}\` };
@@ -1212,7 +1168,7 @@ export async function wxGetStorage<T = unknown>(options: {
   let result: { data: T } | null = null;
   let failErr: { errMsg: string } | null = null;
   try {
-    const raw = await storageProvider.getItem(options.key);
+    const raw = await Storage.getItem(options.key);
     if (raw === null) {
       failErr = { errMsg: 'getStorage:fail data not found' };
     } else {
@@ -1238,7 +1194,7 @@ export async function wxRemoveStorage(options: {
   let ok = false;
   let failErr: { errMsg: string } | null = null;
   try {
-    await storageProvider.removeItem(options.key);
+    await Storage.removeItem(options.key);
     ok = true;
   } catch (err) {
     failErr = { errMsg: \`removeStorage:fail \${err instanceof Error ? err.message : String(err)}\` };
@@ -1250,15 +1206,10 @@ export async function wxRemoveStorage(options: {
     options.complete?.();
   }
 }
-`;
-
-const ADAPTER_STORAGE_SYNC_TS = `import { MMKV } from 'react-native-mmkv';
-
-const mmkv = new MMKV();
 
 export function wxGetStorageSync<T = unknown>(key: string): T | string {
-  const raw = mmkv.getString(key);
-  if (raw === undefined) return '';
+  const raw = Storage.getItemSync(key);
+  if (raw === null) return '';
   try {
     return JSON.parse(raw) as T;
   } catch {
@@ -1268,11 +1219,11 @@ export function wxGetStorageSync<T = unknown>(key: string): T | string {
 
 export function wxSetStorageSync(key: string, data: unknown): void {
   const serialized = JSON.stringify(data);
-  mmkv.set(key, serialized);
+  Storage.setItemSync(key, serialized);
 }
 
 export function wxRemoveStorageSync(key: string): void {
-  mmkv.delete(key);
+  Storage.removeItemSync(key);
 }
 `;
 
@@ -1352,26 +1303,7 @@ export function wxGetLocation(options?: {
 }
 `;
 
-function mediaAdapter(expo: boolean) {
-  const provider = expo
-    ? "import * as ImagePicker from 'expo-image-picker';"
-    : `import {launchImageLibrary} from 'react-native-image-picker';
-const ImagePicker={
- async launchImageLibraryAsync(o:{mediaTypes:string[];allowsMultipleSelection:boolean;selectionLimit:number}){
-  const r=await launchImageLibrary({mediaType:o.mediaTypes.includes('videos')?'mixed':'photo',selectionLimit:o.selectionLimit});
-  if(r.errorCode)throw new Error(r.errorMessage??r.errorCode);
-  return {canceled:r.didCancel,assets:(r.assets??[]).flatMap(a=>a.uri?[{uri:a.uri,fileSize:a.fileSize,type:a.type?.startsWith('video/')?'video':'image'}]:[])};
- }
-};`;
-  const permission = (name: string) =>
-    expo
-      ? `const perm=await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if(!perm.granted){
-        options?.fail?.({errMsg:'${name}:fail auth deny'});
-        return;
-      }`
-      : '';
-  return `${provider}
+const ADAPTER_MEDIA_TS = `import * as ImagePicker from 'expo-image-picker';
 
 export function wxChooseImage(options?: {
   count?: number;
@@ -1381,7 +1313,11 @@ export function wxChooseImage(options?: {
 }): void {
   void (async () => {
     try {
-      ${permission('chooseImage')}
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        options?.fail?.({ errMsg: 'chooseImage:fail auth deny' });
+        return;
+      }
       const res = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
         allowsMultipleSelection: (options?.count ?? 1) > 1,
@@ -1411,7 +1347,11 @@ export function wxChooseMedia(options?: {
 }): void {
   void (async () => {
     try {
-      ${permission('chooseMedia')}
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        options?.fail?.({ errMsg: 'chooseMedia:fail auth deny' });
+        return;
+      }
       const wantsVideo = options?.mediaType?.includes('video') || options?.mediaType?.includes('mix');
       const res = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: wantsVideo ? ['images', 'videos'] : ['images'],
@@ -1436,7 +1376,7 @@ export function wxChooseMedia(options?: {
   })();
 }
 `;
-}
+
 const ADAPTER_NETWORK_TS = `import NetInfo from '@react-native-community/netinfo';
 
 export function wxGetNetworkType(options?: {
@@ -2026,9 +1966,9 @@ export const RUNTIME_TEMPLATES: Record<RuntimeTemplateId, RuntimeTemplate> = {
     id: 'components/drag',
     targetPath: 'src/generated/runtime/components/drag.tsx',
     dependencies: {
-      'react-native-gesture-handler': '~3.3.0',
-      'react-native-reanimated': '4.7.1',
-      'react-native-worklets': '0.13.0',
+      'react-native-gesture-handler': expoModules['react-native-gesture-handler'],
+      'react-native-reanimated': expoModules['react-native-reanimated'],
+      'react-native-worklets': expoModules['react-native-worklets'],
     },
     content: `import type { ViewProps } from 'react-native';
 import {useMemo} from 'react';
@@ -2055,18 +1995,23 @@ export function DragView({positionX,positionY,style,...props}:ViewProps & {posit
     id: 'components/slider',
     targetPath: 'src/generated/runtime/components/slider.tsx',
     content: SLIDER_TSX,
-    dependencies: { '@react-native-community/slider': '^4.5.0' },
+    dependencies: {
+      '@react-native-community/slider': expoModules['@react-native-community/slider'],
+    },
   },
   'components/picker': {
     id: 'components/picker',
     targetPath: 'src/generated/runtime/components/picker.tsx',
     content: PICKER_TSX,
-    dependencies: { '@react-native-picker/picker': '^2.11.0' },
+    dependencies: { '@react-native-picker/picker': expoModules['@react-native-picker/picker'] },
   },
   'adapters/animation': {
     id: 'adapters/animation',
     targetPath: 'src/generated/runtime/adapters/animation.ts',
-    dependencies: { 'react-native-reanimated': '4.7.1', 'react-native-worklets': '0.13.0' },
+    dependencies: {
+      'react-native-reanimated': expoModules['react-native-reanimated'],
+      'react-native-worklets': expoModules['react-native-worklets'],
+    },
     content: `import type { CSSAnimationProperties } from 'react-native-reanimated';
 import type {ViewStyle} from 'react-native';
 
@@ -2123,43 +2068,39 @@ export function wxCreateAnimation(options:Options={}){
     id: 'adapters/transfer',
     targetPath: 'src/generated/runtime/adapters/transfer.ts',
     content: ADAPTER_TRANSFER_TS,
-    dependencies: { 'expo-file-system': '~58.0.18' },
+    dependencies: { 'expo-file-system': expoModules['expo-file-system'] },
   },
   'adapters/storage': {
     id: 'adapters/storage',
     targetPath: 'src/generated/runtime/adapters/storage.ts',
     content: ADAPTER_STORAGE_TS,
-    dependencies: { '@react-native-async-storage/async-storage': '^2.1.0' },
-  },
-  'adapters/storage-sync': {
-    id: 'adapters/storage-sync',
-    targetPath: 'src/generated/runtime/adapters/storage-sync.ts',
-    content: ADAPTER_STORAGE_SYNC_TS,
-    dependencies: { 'react-native-mmkv': '^3.2.0' },
+    dependencies: { 'expo-sqlite': expoModules['expo-sqlite'] },
   },
   'adapters/clipboard': {
     id: 'adapters/clipboard',
     targetPath: 'src/generated/runtime/adapters/clipboard.ts',
     content: ADAPTER_CLIPBOARD_TS,
-    dependencies: { 'expo-clipboard': '~58.0.4' },
+    dependencies: { 'expo-clipboard': expoModules['expo-clipboard'] },
   },
   'adapters/location': {
     id: 'adapters/location',
     targetPath: 'src/generated/runtime/adapters/location.ts',
     content: ADAPTER_LOCATION_TS,
-    dependencies: { 'expo-location': '~58.0.24' },
+    dependencies: { 'expo-location': expoModules['expo-location'] },
   },
   'adapters/media': {
     id: 'adapters/media',
     targetPath: 'src/generated/runtime/adapters/media.ts',
-    content: mediaAdapter(true),
-    dependencies: { 'expo-image-picker': '~58.0.10' },
+    content: ADAPTER_MEDIA_TS,
+    dependencies: { 'expo-image-picker': expoModules['expo-image-picker'] },
   },
   'adapters/network': {
     id: 'adapters/network',
     targetPath: 'src/generated/runtime/adapters/network.ts',
     content: ADAPTER_NETWORK_TS,
-    dependencies: { '@react-native-community/netinfo': '12.0.1' },
+    dependencies: {
+      '@react-native-community/netinfo': expoModules['@react-native-community/netinfo'],
+    },
   },
   'adapters/ui': {
     id: 'adapters/ui',
@@ -2199,32 +2140,6 @@ export function wxCreateAnimation(options:Options={}){
   },
 };
 
-const bareAdapters: Partial<Record<RuntimeTemplateId, string>> = {
-  'adapters/transfer': BARE_TRANSFER_TS,
-  'adapters/clipboard': ADAPTER_CLIPBOARD_TS.replace(
-    "import * as Clipboard from 'expo-clipboard';",
-    "import Clipboard from '@react-native-clipboard/clipboard';",
-  )
-    .replace('setStringAsync', 'setString')
-    .replace('getStringAsync', 'getString'),
-  'adapters/location': ADAPTER_LOCATION_TS.replace(
-    "import * as Location from 'expo-location';",
-    `import Geolocation from '@react-native-community/geolocation';
-const Location={
- requestForegroundPermissionsAsync:()=>new Promise<{status:string}>(resolve=>Geolocation.requestAuthorization(()=>resolve({status:'granted'}),()=>resolve({status:'denied'}))),
- getCurrentPositionAsync:(_:object)=>new Promise<{coords:{latitude:number;longitude:number;speed:number|null;accuracy:number;altitude:number|null}}>((resolve,reject)=>Geolocation.getCurrentPosition(resolve,reject)),
-};`,
-  ),
-  'adapters/media': mediaAdapter(false),
-};
-export function getRuntimeTemplate(id: RuntimeTemplateId, profile = 'expo'): RuntimeTemplate {
-  const base = RUNTIME_TEMPLATES[id];
-  const content = profile !== 'expo' && bareAdapters[id];
-  const dependencies: Partial<Record<RuntimeTemplateId, Record<string, string>>> = {
-    'adapters/transfer': { 'react-native-fs': '2.20.0' },
-    'adapters/location': { '@react-native-community/geolocation': '3.4.0' },
-    'adapters/clipboard': { '@react-native-clipboard/clipboard': '1.17.2' },
-    'adapters/media': { 'react-native-image-picker': '8.3.0' },
-  };
-  return content ? { ...base, content, dependencies: dependencies[id] ?? base.dependencies } : base;
+export function getRuntimeTemplate(id: RuntimeTemplateId): RuntimeTemplate {
+  return RUNTIME_TEMPLATES[id];
 }

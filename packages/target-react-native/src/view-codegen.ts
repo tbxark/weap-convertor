@@ -18,7 +18,7 @@ import {
   type UiNode,
 } from '@weapp-convertor/core';
 import { isTextOnlyStyleProp, parseInlineStyleDeclarations } from '@weapp-convertor/compiler-style';
-import type { RuntimeTemplateId } from '@weapp-convertor/runtime';
+import { getRuntimeTemplate, type RuntimeTemplateId } from '@weapp-convertor/runtime';
 import { formatTypeScript } from './format.js';
 import { BUILTIN_COMPONENT_RULES, UNSUPPORTED_BUILTIN_TAGS } from './registry.js';
 import { buildFormattedViewSourceMap } from './sourcemap.js';
@@ -253,16 +253,27 @@ function attrValueToTsExpr(
   return t.templateLiteral(quasis, expressions);
 }
 
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+/**
+ * Text interpolations that may skip the WXML text helper: loop indexes and string or number data
+ * fields (and their members) that no local shadows. Loop items are unknown; booleans and objects
+ * would render differently in React than in WXML.
+ */
 function isSimpleKnownPrimitiveExpr(
   expr: Expr,
   primitiveFields: ReadonlySet<string>,
   boundLocals: ReadonlySet<string>,
+  numericLocals: ReadonlySet<string>,
 ): boolean {
   if (t.isIdentifier(expr.ast)) {
-    return primitiveFields.has(expr.ast.name) || boundLocals.has(expr.ast.name);
+    const name = expr.ast.name;
+    if (numericLocals.has(name)) return true;
+    return !boundLocals.has(name) && primitiveFields.has(name);
   }
   if (t.isMemberExpression(expr.ast) && t.isIdentifier(expr.ast.object)) {
-    return boundLocals.has(expr.ast.object.name) || primitiveFields.has(expr.ast.object.name);
+    const name = expr.ast.object.name;
+    return !boundLocals.has(name) && primitiveFields.has(name);
   }
   return false;
 }
@@ -421,6 +432,31 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
   const usedRnImports = new Set<string>();
   const usedReactImports = new Set<string>();
   const usedRuntimeWxmlHelpers = new Set<string>();
+  // The native strategy inlines helpers whose result is identical for every valid input.
+  const native = ctx.options.strategy === 'native';
+  /** WXML text interpolation: '' for null or undefined, String() otherwise. */
+  const wxmlText = (expr: t.Expression): t.Expression => {
+    if (native) {
+      // TypeScript rejects `??` whose left side is syntactically never or always nullish.
+      const nullish = syntacticNullishness(expr);
+      if (nullish === 'always') return t.stringLiteral('');
+      return t.callExpression(t.identifier('String'), [
+        nullish === 'never' ? expr : t.logicalExpression('??', expr, t.stringLiteral('')),
+      ]);
+    }
+    usedRuntimeWxmlHelpers.add('toWxmlText');
+    return t.callExpression(t.identifier('toWxmlText'), [expr]);
+  };
+  /** wx:for over a list. Native relies on the typed data contract instead of a runtime check. */
+  const arraySource = (expr: t.Expression, label: string): t.Expression => {
+    if (native) {
+      const nullish = syntacticNullishness(expr);
+      if (nullish === 'always') return t.arrayExpression([]);
+      return nullish === 'never' ? expr : t.logicalExpression('??', expr, t.arrayExpression([]));
+    }
+    usedRuntimeWxmlHelpers.add('assertArray');
+    return t.callExpression(t.identifier('assertArray'), [expr, t.stringLiteral(label)]);
+  };
   const usedRuntimeModuleImports = new Map<RuntimeTemplateId, Set<string>>();
   const usedPackageNamedImports = new Map<string, Set<string>>();
   const usedCustomImports = new Map<string, string>();
@@ -443,6 +479,8 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
 
   const expandingTemplates = new Set<string>();
   const templateBodies = new Map<string, { name: string; body: t.Expression }>();
+  /** Loop index names known to be numbers, per scope (keyed by that scope's bound locals). */
+  const numericLocals = new WeakMap<ReadonlySet<string>, ReadonlySet<string>>();
   let templateIndex = 0;
   let dynamicRegistry = false;
   const hasSlots = component.contract.slots.length > 0;
@@ -461,13 +499,17 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         );
       } else {
         const tsExpr = exprToTsAst(part.value, boundLocals, wxsModules);
-        if (isSimpleKnownPrimitiveExpr(part.value, primitiveFields, boundLocals)) {
+        if (
+          isSimpleKnownPrimitiveExpr(
+            part.value,
+            primitiveFields,
+            boundLocals,
+            numericLocals.get(boundLocals) ?? EMPTY_SET,
+          )
+        ) {
           children.push(t.jsxExpressionContainer(tsExpr));
         } else {
-          usedRuntimeWxmlHelpers.add('toWxmlText');
-          children.push(
-            t.jsxExpressionContainer(t.callExpression(t.identifier('toWxmlText'), [tsExpr])),
-          );
+          children.push(t.jsxExpressionContainer(wxmlText(tsExpr)));
         }
       }
     }
@@ -614,6 +656,10 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         const nextLocals = new Set(boundLocals);
         nextLocals.add(node.item);
         nextLocals.add(node.index);
+        const indexes = new Set(numericLocals.get(boundLocals));
+        indexes.delete(node.item);
+        if (node.index !== node.item) indexes.add(node.index);
+        numericLocals.set(nextLocals, indexes);
         const srcExpr = exprToTsAst(node.source, boundLocals, wxsModules);
         const isNonArrayLiteral =
           t.isNumericLiteral(node.source.ast) ||
@@ -654,11 +700,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           return [trackSpan(t.jsxExpressionContainer(mapCall), node.span)];
         }
         const bodyExpr = wrapSingleOrFragment(bodyItems, keyExpr);
-        usedRuntimeWxmlHelpers.add('assertArray');
-        const guardedSrc = t.callExpression(t.identifier('assertArray'), [
-          srcExpr,
-          t.stringLiteral(node.source.raw),
-        ]);
+        const guardedSrc = arraySource(srcExpr, node.source.raw);
         const mapCb = t.arrowFunctionExpression([itemParam, indexParam], bodyExpr);
         const mapCall = t.callExpression(t.memberExpression(guardedSrc, t.identifier('map')), [
           mapCb,
@@ -906,11 +948,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     if (drag) {
       rnTag = 'DragView';
       usedRuntimeModuleImports.set('components/drag', new Set(['DragView']));
-      Object.assign(usedComponentDependencies, {
-        'react-native-gesture-handler': '~3.3.0',
-        'react-native-reanimated': '4.7.1',
-        'react-native-worklets': '0.13.0',
-      });
+      Object.assign(usedComponentDependencies, getRuntimeTemplate('components/drag').dependencies);
       for (const [name, expr] of Object.entries(drag))
         jsxAttrs.push(
           t.jsxAttribute(
@@ -1475,10 +1513,10 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     }
     if (animated) {
       usedCustomImports.set('Animated', 'react-native-reanimated');
-      Object.assign(usedComponentDependencies, {
-        'react-native-reanimated': '4.7.1',
-        'react-native-worklets': '0.13.0',
-      });
+      Object.assign(
+        usedComponentDependencies,
+        getRuntimeTemplate('adapters/animation').dependencies,
+      );
     }
     styleExprs.push(...conditionalClassStyleExprs, ...externalClassExprs);
     if (inlineStyleProps.length > 0) {
@@ -2032,4 +2070,53 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     usedAssets,
     usedComponentDependencies,
   };
+}
+
+/**
+ * Mirrors TypeScript's syntactic nullishness check (TS2869/TS2871), so native output never puts
+ * `??` behind an operand TypeScript knows is never or always nullish. Unknown node kinds count as
+ * 'sometimes', which keeps the `??` and therefore the semantics.
+ */
+export function syntacticNullishness(node: t.Expression): 'never' | 'always' | 'sometimes' {
+  while (
+    t.isParenthesizedExpression(node) ||
+    t.isTSAsExpression(node) ||
+    t.isTSSatisfiesExpression(node) ||
+    t.isTSNonNullExpression(node) ||
+    t.isTSTypeAssertion(node)
+  )
+    node = node.expression;
+  if (
+    t.isNullLiteral(node) ||
+    (t.isIdentifier(node) && node.name === 'undefined') ||
+    // TypeScript treats `void x` as never nullish, but its value is always undefined.
+    (t.isUnaryExpression(node) && node.operator === 'void')
+  )
+    return 'always';
+  if (t.isConditionalExpression(node)) {
+    const a = syntacticNullishness(node.consequent);
+    const b = syntacticNullishness(node.alternate);
+    return a === b ? a : 'sometimes';
+  }
+  if (t.isSequenceExpression(node)) return syntacticNullishness(node.expressions.at(-1)!);
+  if (t.isAssignmentExpression(node))
+    return ['=', '||=', '&&=', '??='].includes(node.operator) ? 'sometimes' : 'never';
+  if (
+    t.isStringLiteral(node) ||
+    t.isNumericLiteral(node) ||
+    t.isBooleanLiteral(node) ||
+    t.isBigIntLiteral(node) ||
+    t.isRegExpLiteral(node) ||
+    t.isTemplateLiteral(node) ||
+    t.isArrayExpression(node) ||
+    t.isObjectExpression(node) ||
+    t.isUnaryExpression(node) ||
+    t.isUpdateExpression(node) ||
+    t.isBinaryExpression(node) ||
+    t.isArrowFunctionExpression(node) ||
+    t.isFunctionExpression(node) ||
+    t.isClassExpression(node)
+  )
+    return 'never';
+  return 'sometimes';
 }

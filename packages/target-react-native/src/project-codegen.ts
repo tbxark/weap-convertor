@@ -1,11 +1,12 @@
 import {
   toPascalCase,
   type AppConfigIR,
-  type CompileOptions,
   type ComponentIR,
   type GeneratedFile,
 } from '@weapp-convertor/core';
+import { expoTemplate, expoModules } from '@weapp-convertor/runtime';
 import { formatJson, formatTypeScript } from './format.js';
+import { REACT_NAVIGATION_NATIVE_VERSION } from './native-navigation.js';
 
 export interface ProjectScaffoldInput {
   projectName: string;
@@ -16,127 +17,178 @@ export interface ProjectScaffoldInput {
     ios?: Record<string, string>;
     android?: string[];
   };
-  options: CompileOptions;
+}
+
+function slugOf(name: string, fallback: string) {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || fallback
+  );
+}
+
+/** An empty Expo app that converted units are integrated into one at a time. */
+/** React Navigation packages shared by the project scaffold and the migration host shell. */
+const NAVIGATION_DEPENDENCIES = {
+  '@react-navigation/native': REACT_NAVIGATION_NATIVE_VERSION,
+  '@react-navigation/native-stack': '^7.21.0',
+};
+
+const SHELL_APP = `import { NavigationContainer } from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { navigationRef } from './src/navigation/ref';
+import { screens } from './src/navigation/screens';
+
+const Stack = createNativeStackNavigator();
+
+export default function App() {
+  return (
+    <NavigationContainer ref={navigationRef}>
+      <Stack.Navigator>
+        {screens.map((screen) => (
+          <Stack.Screen
+            key={screen.name}
+            name={screen.name}
+            component={screen.component}
+            options={screen.options}
+          />
+        ))}
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+}
+`;
+
+const SHELL_REF = `import { createNavigationContainerRef } from '@react-navigation/native';
+
+/** Root navigator, for compat units that register the Runtime navigation bridge. */
+export const navigationRef = createNavigationContainerRef();
+`;
+
+const SHELL_SCREENS = `import type { ComponentType } from 'react';
+import { Text, View } from 'react-native';
+
+export interface ScreenEntry {
+  /** Converted pages navigate by page path, such as 'pages/detail/index'. */
+  name: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  component: ComponentType<any>;
+  options?: { title?: string; headerShown?: boolean };
+}
+
+function Welcome() {
+  return (
+    <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+      <Text>Migration in progress</Text>
+    </View>
+  );
+}
+
+/** Register migrated screens here. The first entry is the initial route. */
+export const screens: ScreenEntry[] = [
+  { name: 'welcome', component: Welcome, options: { title: 'Welcome' } },
+];
+`;
+
+/**
+ * An empty Expo app that converted units are integrated into one at a time. It already has the
+ * React Navigation container that converted pages rely on, and a screen registry to extend.
+ */
+export async function generateHostShell(input: { projectName: string }): Promise<GeneratedFile[]> {
+  const slug = slugOf(input.projectName, 'app');
+  const { manifest, tsconfig, app, entry, gitignore, license } = expoTemplate;
+  return [
+    {
+      path: 'package.json',
+      kind: 'config',
+      content: formatJson({
+        ...manifest,
+        name: slug,
+        scripts: { ...manifest.scripts, typecheck: 'tsc --noEmit' },
+        dependencies: {
+          ...NAVIGATION_DEPENDENCIES,
+          'react-native-safe-area-context': expoModules['react-native-safe-area-context'],
+          'react-native-screens': expoModules['react-native-screens'],
+          ...manifest.dependencies,
+        },
+      }),
+    },
+    { path: manifest.main, kind: 'code', content: entry },
+    { path: '.gitignore', kind: 'config', content: gitignore },
+    { path: 'EXPO_TEMPLATE_LICENSE.txt', kind: 'config', content: license },
+    {
+      path: 'app.json',
+      kind: 'config',
+      content: formatJson({ expo: { ...app, name: input.projectName, slug } }),
+    },
+    { path: 'tsconfig.json', kind: 'config', content: formatJson(tsconfig) },
+    { path: 'App.tsx', kind: 'code', content: await formatTypeScript(SHELL_APP, 'App.tsx') },
+    {
+      path: 'src/navigation/ref.ts',
+      kind: 'code',
+      content: await formatTypeScript(SHELL_REF, 'ref.ts'),
+    },
+    {
+      path: 'src/navigation/screens.tsx',
+      kind: 'code',
+      content: await formatTypeScript(SHELL_SCREENS, 'screens.tsx'),
+    },
+  ];
 }
 
 export async function generateProjectScaffold(
   input: ProjectScaffoldInput,
 ): Promise<GeneratedFile[]> {
-  const {
-    projectName,
-    appConfig,
-    components = [],
-    extraDependencies,
-    extraPermissions,
-    options,
-  } = input;
+  const { projectName, appConfig, components = [], extraDependencies, extraPermissions } = input;
   const files: GeneratedFile[] = [];
-  const slug =
-    projectName
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'weapp-app';
+  const slug = slugOf(projectName, 'weapp-app');
 
-  if (options.profile !== 'integration') {
-    const pkgJson = {
-      name: slug,
-      version: '1.0.0',
-      private: true,
-      main: 'index.ts',
-      scripts:
-        options.profile === 'expo'
-          ? {
-              start: 'expo start',
-              android: 'expo start --android',
-              ios: 'expo start --ios',
-              typecheck: 'tsc --noEmit',
-            }
-          : {
-              start: 'react-native start',
-              android: 'react-native run-android',
-              ios: 'react-native run-ios',
-              typecheck: 'tsc --noEmit',
-            },
-      dependencies: {
-        '@react-navigation/native': '^7.5.0',
-        '@react-navigation/native-stack': '^7.21.0',
-        ...(appConfig.tabBar && appConfig.tabBar.list.length > 0
-          ? { '@react-navigation/bottom-tabs': '^7.22.0' }
-          : {}),
-        ...(options.profile === 'expo' ? { expo: '~58.0.0' } : {}),
-        react: options.profile === 'expo' ? '19.3.0' : '19.3.1',
-        'react-native': options.profile === 'expo' ? '0.88.2' : '0.89.0',
-        'react-native-safe-area-context': '^5.3.0',
-        'react-native-screens': '^4.9.0',
-        ...extraDependencies,
-      },
-      devDependencies: {
-        ...(options.profile === 'bare' && extraDependencies['react-native-reanimated']
-          ? { '@react-native/babel-preset': '0.89.0' }
-          : {}),
-        '@types/react': '^19.3.0',
-        typescript: '^6.0.0',
-      },
-    };
-
-    files.push({
-      path: 'package.json',
+  const { manifest, tsconfig, app, entry, gitignore, license } = expoTemplate;
+  const pkgJson = {
+    ...manifest,
+    name: slug,
+    scripts: { ...manifest.scripts, typecheck: 'tsc --noEmit' },
+    dependencies: {
+      ...NAVIGATION_DEPENDENCIES,
+      ...(appConfig.tabBar?.list.length ? { '@react-navigation/bottom-tabs': '^7.22.0' } : {}),
+      'react-native-safe-area-context': expoModules['react-native-safe-area-context'],
+      'react-native-screens': expoModules['react-native-screens'],
+      ...extraDependencies,
+      ...manifest.dependencies,
+    },
+  };
+  const infoPlist = extraPermissions?.ios;
+  const permissions = extraPermissions?.android;
+  files.push(
+    { path: 'package.json', kind: 'config', content: formatJson(pkgJson) },
+    { path: manifest.main, kind: 'code', content: entry },
+    { path: '.gitignore', kind: 'config', content: gitignore },
+    { path: 'EXPO_TEMPLATE_LICENSE.txt', kind: 'config', content: license },
+    {
+      path: 'app.json',
       kind: 'config',
-      content: formatJson(pkgJson),
-    });
-
-    if (options.profile === 'bare' && extraDependencies['react-native-reanimated']) {
-      files.push({
-        path: 'babel.config.js',
-        kind: 'config',
-        content:
-          "module.exports = { presets: ['module:@react-native/babel-preset'], plugins: ['react-native-worklets/plugin'] };\n",
-      });
-    }
-    if (options.profile === 'expo') {
-      const iosInfoPlist =
-        extraPermissions?.ios && Object.keys(extraPermissions.ios).length > 0
-          ? extraPermissions.ios
-          : undefined;
-      const androidPerms =
-        extraPermissions?.android && extraPermissions.android.length > 0
-          ? extraPermissions.android
-          : undefined;
-      files.push({
-        path: 'app.json',
-        kind: 'config',
-        content: formatJson({
-          expo: {
-            name: appConfig.window.navigationBarTitleText ?? projectName,
-            slug,
-            version: '1.0.0',
-            orientation: 'portrait',
-            platforms: ['ios', 'android'],
-            ...(iosInfoPlist ? { ios: { infoPlist: iosInfoPlist } } : {}),
-            ...(androidPerms ? { android: { permissions: androidPerms } } : {}),
-          },
-        }),
-      });
-    }
-
-    files.push({
+      content: formatJson({
+        expo: {
+          ...app,
+          name: appConfig.window.navigationBarTitleText || projectName,
+          slug,
+          platforms: ['ios', 'android'],
+          ios: { ...app.ios, ...(infoPlist && Object.keys(infoPlist).length ? { infoPlist } : {}) },
+          ...(permissions?.length ? { android: { permissions } } : {}),
+        },
+      }),
+    },
+    {
       path: 'tsconfig.json',
       kind: 'config',
       content: formatJson({
-        compilerOptions: {
-          target: 'ES2023',
-          module: 'ESNext',
-          moduleResolution: 'Bundler',
-          jsx: 'react-jsx',
-          strict: true,
-          noUncheckedIndexedAccess: true,
-          skipLibCheck: true,
-          noEmit: true,
-        },
-        include: ['index.ts', 'App.tsx', 'src'],
+        ...tsconfig,
+        compilerOptions: { ...tsconfig.compilerOptions, noUncheckedIndexedAccess: true },
+        include: [manifest.main, 'App.tsx', 'src'],
       }),
-    });
-  }
+    },
+  );
 
   // Generate navigation router under src/generated/navigation/AppNavigator.tsx
   const routeByPath = new Map(appConfig.routes.map((r) => [r.pagePath, r]));
@@ -281,7 +333,49 @@ export async function generateProjectScaffold(
     content: await formatTypeScript(navLines.join('\n'), 'AppNavigator.tsx'),
   });
 
+  files.push(await generateAppProvider());
+  const gestures = Boolean(extraDependencies['react-native-gesture-handler']);
+  const appTsx = [
+    ...(gestures ? ["import { GestureHandlerRootView } from 'react-native-gesture-handler';"] : []),
+
+    "import { SafeAreaProvider } from 'react-native-safe-area-context';",
+    "import { AppNavigator } from './src/generated/navigation/AppNavigator';",
+    "import { AppProvider } from './src/generated/app/AppProvider';",
+    '',
+    'export default function App() {',
+
+    '  return (',
+    ...(gestures ? ['<GestureHandlerRootView style={{flex:1}}>'] : []),
+    '    <SafeAreaProvider>',
+    '      <AppProvider>',
+    '        <AppNavigator />',
+    '      </AppProvider>',
+    '    </SafeAreaProvider>',
+    ...(gestures ? ['</GestureHandlerRootView>'] : []),
+    '  );',
+    '}',
+    '',
+  ].join('\n');
+
   files.push({
+    path: 'App.tsx',
+    kind: 'code',
+    content: await formatTypeScript(appTsx, 'App.tsx'),
+  });
+
+  files.push({
+    path: 'src/custom/README.md',
+    kind: 'report',
+    content:
+      '# Custom User Area\n\nPlace manually maintained adapters, overrides, and wrappers here. Files in `src/custom/` are never overwritten after initial scaffold.\n',
+  });
+
+  return files;
+}
+
+/** App lifecycle bridge that exposes appStore to getApp() and runs onLaunch, onShow and onHide. */
+export async function generateAppProvider(): Promise<GeneratedFile> {
+  return {
     path: 'src/generated/app/AppProvider.tsx',
     kind: 'code',
     content: await formatTypeScript(
@@ -310,66 +404,5 @@ export function AppProvider({children}:{children:ReactNode}){
 }`,
       'AppProvider.tsx',
     ),
-  });
-  if (options.profile !== 'integration') {
-    const entry =
-      options.profile === 'expo'
-        ? [
-            "import { registerRootComponent } from 'expo';",
-            "import App from './App';",
-            '',
-            'registerRootComponent(App);',
-          ]
-        : [
-            "import { AppRegistry } from 'react-native';",
-            "import App from './App';",
-            '',
-            'AppRegistry.registerComponent(' + JSON.stringify(toPascalCase(slug)) + ', () => App);',
-          ];
-    files.push({
-      path: 'index.ts',
-      kind: 'code',
-      content: await formatTypeScript(entry.join('\n'), 'index.ts'),
-    });
-
-    const gestures = Boolean(extraDependencies['react-native-gesture-handler']);
-    const appTsx = [
-      ...(gestures
-        ? ["import { GestureHandlerRootView } from 'react-native-gesture-handler';"]
-        : []),
-
-      "import { SafeAreaProvider } from 'react-native-safe-area-context';",
-      "import { AppNavigator } from './src/generated/navigation/AppNavigator';",
-      "import { AppProvider } from './src/generated/app/AppProvider';",
-      '',
-      'export default function App() {',
-
-      '  return (',
-      ...(gestures ? ['<GestureHandlerRootView style={{flex:1}}>'] : []),
-      '    <SafeAreaProvider>',
-      '      <AppProvider>',
-      '        <AppNavigator />',
-      '      </AppProvider>',
-      '    </SafeAreaProvider>',
-      ...(gestures ? ['</GestureHandlerRootView>'] : []),
-      '  );',
-      '}',
-      '',
-    ].join('\n');
-
-    files.push({
-      path: 'App.tsx',
-      kind: 'code',
-      content: await formatTypeScript(appTsx, 'App.tsx'),
-    });
-
-    files.push({
-      path: 'src/custom/README.md',
-      kind: 'report',
-      content:
-        '# Custom User Area\n\nPlace manually maintained adapters, overrides, and wrappers here. Files in `src/custom/` are never overwritten after initial scaffold.\n',
-    });
-  }
-
-  return files;
+  };
 }

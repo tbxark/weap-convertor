@@ -118,6 +118,8 @@ export function buildCoverage(
 }
 
 export function buildManifestAndReports(opts: {
+  entry?: string;
+  unit?: CompilationManifest['unit'];
   configFiles: readonly string[];
   inputHash: string;
   options: CompileOptions;
@@ -147,12 +149,12 @@ export function buildManifestAndReports(opts: {
       mode: options.mode,
       stateMode: options.stateMode,
       target: options.target,
-      profile: options.profile,
       designWidth: options.designWidth,
       rpxMode: options.rpxMode,
       fixedWidth: options.fixedWidth,
       pxScale: options.pxScale,
       eventMode: options.eventMode,
+      ...(options.strategy ? { strategy: options.strategy } : {}),
       emitIR: options.emitIR,
       emitSourceMaps: options.emitSourceMaps,
       capabilities: options.capabilities,
@@ -257,6 +259,8 @@ export function buildManifestAndReports(opts: {
 
   const manifest: CompilationManifest = {
     schemaVersion: 2,
+    ...(opts.entry ? { entry: opts.entry } : {}),
+    ...(opts.unit ? { unit: opts.unit } : {}),
     irVersion: 2,
     compilerVersion: COMPILER_VERSION,
     upstreamRef: UPSTREAM_REF,
@@ -265,7 +269,6 @@ export function buildManifestAndReports(opts: {
     migration: options.migration,
     mode: options.mode,
     target: options.target,
-    profile: options.profile,
     sourceToTarget,
     generatedFiles,
     contracts,
@@ -291,7 +294,8 @@ export function buildManifestAndReports(opts: {
         !d.feature?.startsWith('type.') &&
         d.feature !== 'npm.review' &&
         d.feature !== 'style.inline' &&
-        d.feature !== 'page.events')
+        d.feature !== 'page.events' &&
+        d.feature !== 'strategy.compat')
     )
       continue;
     const id = d.code + '-' + sha256([d.feature, d.message].join('|')).slice(0, 12);
@@ -390,9 +394,6 @@ export function buildManifestAndReports(opts: {
 export function renderReport(report: MigrationReport): string {
   const lines = [
     '# Migration report',
-    ...(report.dependencies['react-native-mmkv']
-      ? ['', 'MMKV requires a native development build. Expo Go cannot load this module.']
-      : []),
     '',
     '## Verification',
     '',

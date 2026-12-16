@@ -8,6 +8,7 @@ export * from './symbols.js';
 export * from './vfs.js';
 export * from './context.js';
 export * from './cache.js';
+export * from './convert.js';
 
 import type { CompilerPlugin, TargetBackend, ApiRule, ComponentRule } from './contracts.js';
 export const definePlugin = (plugin: CompilerPlugin) => plugin;

@@ -15,10 +15,14 @@ import {
   verifyProject,
   type VerifyOptions,
   inspectDirectory,
+  OutputScopeError,
   watchDirectory,
+  type WriteSummary,
   reportWithConflicts,
   writeResult,
 } from '@weapp-convertor/node';
+import { registerConvert } from './convert.js';
+import { registerWorkspace } from './workspace.js';
 
 export interface CliFlags {
   output?: string;
@@ -27,9 +31,9 @@ export interface CliFlags {
   strict?: boolean;
   stateMode?: CompileOptions['stateMode'];
   target?: CompileOptions['target'];
-  profile?: CompileOptions['profile'];
   rpxMode?: CompileOptions['rpxMode'];
   fixedWidth?: number;
+  strategy?: CompileOptions['strategy'];
   format?: 'text' | 'json';
   emitIr?: boolean;
   dryRun?: boolean;
@@ -56,9 +60,9 @@ function mergeCliOptions(
     ...(flags.strict ? { mode: 'strict' } : {}),
     ...(flags.stateMode !== undefined ? { stateMode: flags.stateMode } : {}),
     ...(flags.target !== undefined ? { target: flags.target } : {}),
-    ...(flags.profile !== undefined ? { profile: flags.profile } : {}),
     ...(flags.rpxMode !== undefined ? { rpxMode: flags.rpxMode } : {}),
     ...(flags.fixedWidth !== undefined ? { fixedWidth: flags.fixedWidth } : {}),
+    ...(flags.strategy !== undefined ? { strategy: flags.strategy } : {}),
     ...(flags.emitIr !== undefined ? { emitIR: flags.emitIr } : {}),
   }) as Partial<CompileOptions>;
 }
@@ -85,22 +89,30 @@ function withCompileOptions(command: Command): Command {
     .option('--no-cache', 'Disable stage cache')
     .option('--state-mode <mode>', 'State lowering: auto | hooks | store')
     .option('-t, --target <target>', 'Target platform backend (default: react-native)')
-    .option('--profile <profile>', 'Target profile: expo | bare | integration')
     .option('--rpx-mode <mode>', 'RPX mode: responsive | fixed | prop')
     .option('--fixed-width <px>', 'Fixed width in px when --rpx-mode fixed', Number)
+    .addOption(
+      new Option(
+        '--strategy <strategy>',
+        'compat Runtime or native React Navigation output',
+      ).choices(['compat', 'native']),
+    )
 
     .option('--emit-ir', 'Emit serialized IR files under migration/ir/');
 }
 
-async function waitForShutdown(close: () => Promise<void>) {
+async function waitForShutdown(close: () => Promise<void>, signal: AbortSignal) {
   await new Promise<void>((resolve, reject) => {
     const stop = () => {
+      signal.removeEventListener('abort', stop);
       process.off('SIGINT', stop);
       process.off('SIGTERM', stop);
       void close().then(resolve, reject);
     };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
+    signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted) stop();
   });
 }
 export async function runCli(argv: string[]): Promise<number> {
@@ -137,14 +149,39 @@ export async function runCli(argv: string[]): Promise<number> {
       if (cache) opts.cache = cache;
       const result = await compileDirectory(inputPath, opts);
 
-      const writeSummary =
-        result.status !== 'failed' && flags.output
-          ? await writeResult(result, flags.output, {
-              ...(flags.force !== undefined ? { force: flags.force } : {}),
-              ...(flags.dryRun !== undefined ? { dryRun: flags.dryRun } : {}),
-              inputRoot: inputPath,
-            })
-          : null;
+      let writeSummary: WriteSummary | null = null;
+      if (result.status !== 'failed' && flags.output) {
+        try {
+          writeSummary = await writeResult(result, flags.output, {
+            ...(flags.force !== undefined ? { force: flags.force } : {}),
+            ...(flags.dryRun !== undefined ? { dryRun: flags.dryRun } : {}),
+            inputRoot: inputPath,
+          });
+        } catch (error) {
+          if (!(error instanceof OutputScopeError)) throw error;
+          exitCode = 2;
+          if (flags.format === 'json') {
+            const diagnostic = {
+              code: error.code,
+              message: error.message,
+              severity: 'error',
+              blocking: true,
+            };
+            const diagnostics = [...result.diagnostics, diagnostic];
+            process.stdout.write(
+              JSON.stringify({
+                status: 'failed',
+                diagnostics,
+                report: { ...result.report, diagnostics },
+                writeSummary: null,
+              }) + '\n',
+            );
+          } else {
+            process.stderr.write(`${error.code}: ${error.message}\n`);
+          }
+          return;
+        }
+      }
 
       const conflicts = writeSummary?.conflicts.length ?? 0;
       const verification =
@@ -212,6 +249,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const fileCfg = await loadConfigFile(flags.config);
       const opts = mergeCliOptions(fileCfg, flags);
       if (flags.cache !== false) opts.cache = createNodeCache();
+      const shutdown = new AbortController();
       const controller = watchDirectory(
         inputPath,
         flags.output!,
@@ -224,6 +262,12 @@ export async function runCli(argv: string[]): Promise<number> {
             );
           },
           onError(err) {
+            if (err instanceof OutputScopeError) {
+              process.stderr.write(`[watch] ${err.code}: ${err.message}\n`);
+              exitCode = 2;
+              shutdown.abort();
+              return;
+            }
             process.stderr.write(
               `[watch] error: ${err instanceof Error ? err.message : String(err)}\n`,
             );
@@ -231,11 +275,28 @@ export async function runCli(argv: string[]): Promise<number> {
         },
       );
 
-      await waitForShutdown(() => controller.close());
+      await waitForShutdown(() => controller.close(), shutdown.signal);
     });
+
+  registerConvert(
+    program,
+    async (flags) => mergeCliOptions(await loadConfigFile(flags.config), flags),
+    (code) => {
+      exitCode = code;
+    },
+  );
+
+  registerWorkspace(
+    program,
+    async (flags) => mergeCliOptions(await loadConfigFile(flags.config), flags),
+    (code) => {
+      exitCode = code;
+    },
+  );
 
   program
     .command('verify <directory>')
+    .description('Run project checks on a generated project and update migration/report.json')
     .option('--install', 'Install dependencies first')
     .option('--strict', 'Require all project checks and no blockers')
     .addOption(new Option('--platform <name>').choices(['ios', 'android']))
@@ -256,7 +317,41 @@ export async function runCli(argv: string[]): Promise<number> {
     await program.parseAsync(argv);
     return exitCode;
   } catch (err) {
-    if (err instanceof CommanderError) return err.exitCode === 0 ? 0 : 2;
+    if (err instanceof CommanderError) {
+      if (err.exitCode === 0) return 0;
+      // convert promises a single JSON document on stdout even for rejected arguments.
+      const args = argv.slice(2);
+      const format = args[args.indexOf('--format') + 1];
+      const command = args[0] ?? '';
+      if (
+        ['convert', 'init', 'plan', 'diff', 'accept', 'status', 'changes'].includes(command) &&
+        (format === 'json' || args.includes('--format=json'))
+      )
+        process.stdout.write(
+          JSON.stringify(
+            {
+              schemaVersion: 1,
+              command,
+              status: 'failed',
+              ...(command === 'convert'
+                ? { unit: null, artifacts: [], dependencies: [], tasks: [], writeSummary: null }
+                : {}),
+              diagnostics: [
+                {
+                  code: 'MP5004',
+                  severity: 'error',
+                  blocking: true,
+                  feature: command === 'convert' ? 'convert.options' : 'workspace.options',
+                  message: err.message,
+                },
+              ],
+            },
+            null,
+            2,
+          ) + '\n',
+        );
+      return 2;
+    }
     if (err instanceof CompilerInternalError) {
       process.stderr.write(`Internal error: ${err.message}\n`);
       return 3;

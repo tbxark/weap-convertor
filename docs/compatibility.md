@@ -1,23 +1,21 @@
 # 支持范围与接入条件
 
-## 工程和宿主
+## Expo 工程
 
-| Profile       | 默认选择                                            | 仍需宿主处理                                        |
-| ------------- | --------------------------------------------------- | --------------------------------------------------- |
-| `expo`        | Expo 58、React Native 0.88.2、Expo 入口及原生适配器 | 权限描述、开发构建、签名、真机验证                  |
-| `bare`        | React Native 0.89.0、AppRegistry 和独立原生模块     | iOS/Android 工程、CLI、自动链接、权限及签名         |
-| `integration` | 可嵌入工程的源码和 Bare 适配器                      | 入口、依赖、导航、Provider、手势根节点及 Babel 配置 |
+整项目使用 Expo SDK 58、React Native 0.88.2 和 React Navigation。迁移前删除旧配置中的 `profile` 字段和 CLI 的 `--profile` 参数。单视图和单组件仍只输出所需代码。自定义原生模块需要可加载相应模块的开发构建。
 
 原生能力默认按实际使用生成。可通过 `capabilities` 禁用能力或指定具体 API 的 Provider。插件通过 `registerApi`、`registerComponent`、`registerDependency` 注册映射。替换已有规则时按接口传入 `{ override: true }`。插件代码在宿主中执行，变更实现时同步更新 `cacheKey`，未声明缓存键的插件会禁用跨编译复用。
 
-| 能力       | Expo                                           | Bare 和 integration                   |
-| ---------- | ---------------------------------------------- | ------------------------------------- |
-| 文件和传输 | `expo-file-system/legacy`                      | `react-native-fs`                     |
-| 剪贴板     | `expo-clipboard`                               | `@react-native-clipboard/clipboard`   |
-| 定位       | `expo-location`                                | `@react-native-community/geolocation` |
-| 相册       | `expo-image-picker`                            | `react-native-image-picker`           |
-| 同步存储   | MMKV，需原生开发构建                           | MMKV                                  |
-| 动画和拖动 | Reanimated、Worklets，拖动另需 Gesture Handler | 同左，Worklets 的 Babel 插件放在最后  |
+| 能力           | 依赖                                           |
+| -------------- | ---------------------------------------------- |
+| 文件和传输     | `expo-file-system/legacy`                      |
+| 剪贴板         | `expo-clipboard`                               |
+| 定位           | `expo-location`                                |
+| 相册           | `expo-image-picker`                            |
+| 同步与异步存储 | `expo-sqlite/kv-store`，两类调用共用同一存储   |
+| 动画和拖动     | Reanimated、Worklets，拖动另需 Gesture Handler |
+
+旧生成应用的 MMKV 和 AsyncStorage 数据不会自动复制到 SQLite。已有线上数据需要在应用升级前安排迁移。
 
 `wx.env.USER_DATA_PATH`、文件管理器子集、上传下载、进度和取消使用宿主文件系统。业务需要验证 URI、权限拒绝、取消时序及大文件。媒体适配器打开系统相册。相机、高级选择器、支付和平台专用服务需要独立接入。请核对 `report.json` 中的依赖与权限。
 

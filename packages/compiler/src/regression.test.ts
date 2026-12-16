@@ -301,6 +301,13 @@ describe('compiler regression coverage', () => {
     });
     const pkg = JSON.parse(output(result, 'package.json'));
     expect(pkg.name).toBe('shop-app');
+    expect(pkg.dependencies.expo).toMatch(/^~58\./);
+    expect(pkg.dependencies['expo-router']).toBeUndefined();
+    expect(pkg.dependencies['expo-sqlite']).toBeUndefined();
+    expect(JSON.parse(output(result, 'tsconfig.json')).extends).toBe('expo/tsconfig.base');
+    expect(output(result, '.gitignore')).toContain('.expo/');
+    expect(output(result, 'EXPO_TEMPLATE_LICENSE.txt')).toContain('650 Industries');
+    expect(result.manifest).not.toHaveProperty('profile');
     expect(output(result, pkg.main)).toContain('registerRootComponent(App)');
     const nav = output(result, 'AppNavigator.tsx');
     expect(nav).toContain('Tab.Navigator initialRouteName="about"');
@@ -324,7 +331,7 @@ describe('compiler regression coverage', () => {
     const hook = output(result, 'useCard.ts');
     expect(hook).toContain('wxSetStorageSync(');
     expect(hook).not.toContain('self.');
-    expect(output(result, 'storage-sync.ts')).toContain('react-native-mmkv');
+    expect(output(result, 'storage.ts')).toContain('expo-sqlite/kv-store');
     expect(output(result, 'slider.tsx')).not.toContain('@react-native-picker');
     expect(result.manifest.dependencies).not.toHaveProperty('@react-native-picker/picker');
     expect(output(result, 'CardView.tsx')).toContain('value: value');

@@ -782,7 +782,8 @@ export async function linkComponent(opts: {
         });
       }
       const hinted = typeHints?.data?.[s.name];
-      const finalType = hinted ?? s.typeHint ?? 'unknown';
+      // `null` only describes the initial value; the hook state is widened to unknown to match.
+      const finalType = hinted ?? (s.typeHint === 'null' ? 'unknown' : s.typeHint) ?? 'unknown';
       const typeSource: SymbolInfo['typeSource'] = hinted
         ? 'hint'
         : s.typeHint

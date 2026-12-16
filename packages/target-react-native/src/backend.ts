@@ -10,6 +10,7 @@ import {
   toPascalCase,
   type CompilationContext,
   type ComponentIR,
+  type RouteIR,
   type GeneratedFile,
   type StyleRuleIR,
   type TargetApiCapability,
@@ -22,10 +23,11 @@ import {
 import { collectComponentStyleBuckets, isTextOnlyStyleProp } from '@weapp-convertor/compiler-style';
 import { getRuntimeTemplate, type RuntimeTemplateId } from '@weapp-convertor/runtime';
 import { generateControllerAndIndex } from './controller-codegen.js';
-import { generateProjectScaffold } from './project-codegen.js';
+import { generateHostShell, generateProjectScaffold } from './project-codegen.js';
 import { generateStylesFile } from './styles-codegen.js';
 import { generateTypesFile } from './types-codegen.js';
 import { generateViewFile } from './view-codegen.js';
+import { createFragment, listImports } from './fragments.js';
 
 async function emitSingleUnit(opts: {
   component: ComponentIR;
@@ -41,6 +43,7 @@ async function emitSingleUnit(opts: {
   apiCaps: Map<string, TargetApiCapability>;
   usedAssets: Set<string>;
   extraComponentDeps: Record<string, string>;
+  routes?: readonly RouteIR[];
 }): Promise<GeneratedFile[]> {
   const {
     component,
@@ -152,9 +155,18 @@ async function emitSingleUnit(opts: {
     runtimeRelDir,
     pluginApiRules: apiRules,
     hasSlots,
+    ...(opts.routes ? { routes: opts.routes } : {}),
   });
 
   for (const tpl of ctrlRes.usedRuntimeTemplates) usedRuntimeTemplates.add(tpl);
+  if (ctx.options.strategy === 'native')
+    reportCompatModules(component, ctx, [
+      ...(component.contract.handlers.some((h) => h.signature.includes('WxmlEvent'))
+        ? (['wxml'] as const)
+        : []),
+      ...viewRes.usedRuntimeHelpers,
+      ...ctrlRes.usedRuntimeTemplates,
+    ]);
   for (const [apiName, info] of ctrlRes.usedCapabilities) {
     const prev = apiCaps.get(apiName);
     apiCaps.set(apiName, {
@@ -197,6 +209,40 @@ async function emitSingleUnit(opts: {
 
   sourceToTarget[component.source] = emittedPaths;
   return files;
+}
+
+const COMPAT_ACTIONS: Partial<Record<RuntimeTemplateId, string>> = {
+  wxml: 'Pass RN events or explicit values to handlers instead of WXML event objects, and iterate objects, strings or numbers explicitly',
+  'adapters/navigation':
+    'Dynamic URLs, callbacks and tab targets keep the adapter. Call the host navigator with explicit route names and params',
+  'adapters/lifecycle':
+    'Replace usePageLifecycle with useEffect and useFocusEffect, keeping load, show, ready, hide and unload order',
+  'adapters/app': 'Replace getApp() with a host store, context or service',
+  state:
+    'Store mode keeps setData semantics such as synchronous reads after a write. Compute next values locally and retry with --state-mode hooks',
+  path: 'Store mode keeps setData path updates. Compute next values locally and retry with --state-mode hooks',
+  useInstance:
+    'Store mode keeps setData semantics such as synchronous reads after a write. Compute next values locally and retry with --state-mode hooks',
+};
+
+/** Under the native strategy every remaining Runtime module becomes a reviewable task. */
+function reportCompatModules(
+  component: ComponentIR,
+  ctx: CompilationContext,
+  modules: readonly RuntimeTemplateId[],
+) {
+  for (const module of [...new Set(modules)].sort())
+    ctx.addDiagnostic({
+      code: DiagnosticCodes.COMPAT_FALLBACK,
+      severity: 'warning',
+      blocking: false,
+      feature: 'strategy.compat',
+      span: { file: component.source, start: 0, end: 0 },
+      message: `${component.source} still uses src/generated/runtime/${module} under the native strategy`,
+      suggestion:
+        COMPAT_ACTIONS[module] ??
+        'Bind this API to a host service or an RN library, then drop the adapter import',
+    });
 }
 
 function emitManualAdapters(
@@ -313,7 +359,7 @@ export function checkImports(
 }
 export const reactNativeTarget: TargetBackend = {
   id: 'react-native',
-  displayName: 'React Native (TSX / Expo / Bare)',
+  displayName: 'React Native (Expo)',
 
   async emitComponent(input: TargetEmitComponentContext): Promise<TargetEmitResult> {
     const runtimeRoot = 'src/generated/runtime';
@@ -348,7 +394,7 @@ export const reactNativeTarget: TargetBackend = {
     }
 
     for (const tplId of [...usedRuntimeTemplates].sort()) {
-      const tpl = getRuntimeTemplate(tplId, input.ctx.options.profile);
+      const tpl = getRuntimeTemplate(tplId);
       files.push({
         path: tpl.targetPath,
         kind: 'code',
@@ -384,7 +430,13 @@ export const reactNativeTarget: TargetBackend = {
       const emitted = await cachedStage(
         ctx,
         'rn-codegen',
-        [unit.ir, [...unit.templatesMap], project.appStyles, unit.outDir],
+        [
+          unit.ir,
+          [...unit.templatesMap],
+          project.appStyles,
+          unit.outDir,
+          ctx.options.strategy === 'native' ? project.appConfig?.routes : null,
+        ],
         async (local) => {
           const templates = new Set<RuntimeTemplateId>(),
             assets = new Set<string>(),
@@ -405,6 +457,7 @@ export const reactNativeTarget: TargetBackend = {
             apiCaps: caps,
             usedAssets: assets,
             extraComponentDeps: deps,
+            ...(project.appConfig ? { routes: project.appConfig.routes } : {}),
           });
           return {
             files,
@@ -501,7 +554,7 @@ export default function ${name}({children,slots,style}:${name}Props){
     }
 
     for (const tplId of [...usedRuntimeTemplates].sort()) {
-      const tpl = getRuntimeTemplate(tplId, input.ctx.options.profile);
+      const tpl = getRuntimeTemplate(tplId);
       if (!seenPaths.has(tpl.targetPath)) {
         seenPaths.add(tpl.targetPath);
         files.push({
@@ -522,7 +575,15 @@ export function useAppInstance(){
       }
     }
 
-    if (project.appConfig) {
+    // Component packages are declared even without a scaffold so import checks see them.
+    if (Object.keys(extraComponentDeps).length > 0) {
+      apiCapabilities.set('component.deps', {
+        support: 'adapter',
+        count: Object.keys(extraComponentDeps).length,
+        dependencies: extraComponentDeps,
+      });
+    }
+    if (project.appConfig && input.scaffold !== false) {
       const extraDeps: Record<string, string> = { ...extraComponentDeps };
       const extraPermissions: { ios: Record<string, string>; android: string[] } = {
         ios: {},
@@ -539,13 +600,6 @@ export function useAppInstance(){
           }
         }
       }
-      if (Object.keys(extraComponentDeps).length > 0) {
-        apiCapabilities.set('component.deps', {
-          support: 'adapter',
-          count: Object.keys(extraComponentDeps).length,
-          dependencies: extraComponentDeps,
-        });
-      }
       const projectName = basenamePosix(project.root || 'weapp-app') || 'weapp-app';
       const scaffoldFiles = await generateProjectScaffold({
         projectName,
@@ -553,7 +607,6 @@ export function useAppInstance(){
         components: project.components,
         extraDependencies: extraDeps,
         extraPermissions,
-        options: ctx.options,
       });
       files.push(...scaffoldFiles);
     }
@@ -567,6 +620,10 @@ export function useAppInstance(){
     );
     return { files, sourceToTarget, apiCapabilities, usedAssets };
   },
+
+  listImports,
+  createHostShell: generateHostShell,
+  createFragment,
 
   validateGeneratedFile(file: GeneratedFile, ctx: CompilationContext): void {
     if (file.kind !== 'code' || typeof file.content !== 'string') return;

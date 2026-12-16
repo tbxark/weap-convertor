@@ -2,9 +2,13 @@
 
 已确认的架构选择见[决策记录](decisions.md)，当前实现和未验收部分见[审查记录](review.md)。
 
+## 渐进式迁移
+
+按[渐进式迁移设计](incremental-migration.md)推进。P0 已隔离局部写入。P1 已通过 `convert` 支持项目上下文中的单文件、单组件、单页、App 和路由转换，输出完整文件、片段或 IR。P2 已提供迁移工作区：候选、差异、基线接受、变化检测和中断恢复。P3 已提供按单元的 `--strategy compat|native`、带 React Navigation 的 Expo 壳、Runtime 使用追踪和已有 RN 工程接入验证。[Skills](../skills/weapp-migrate/SKILL.md) 在支持工作区的 CLI 上使用 `--workspace`，旧版本回退到独立候选目录。
+
 ## 优先验证真实宿主
 
-- 为 Expo 和 Bare 各维护一套可安装的示例，补充 Metro、Android、iOS 构建以及设备测试。
+- 保持 Expo 示例与模板的 SDK 一致，在 CI 中增加 Metro 导出、Android 和 iOS 构建及设备测试。
 - 用同一套样例覆盖启动、登录、导航、媒体权限、文件传输、取消和网络中断。记录系统版本、权限状态和实际回调顺序。
 - 对常用页面建立截图和交互回归基线，优先覆盖动态样式、嵌套插槽、动画、滚动与拖动冲突。
 

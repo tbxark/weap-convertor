@@ -282,25 +282,42 @@ it('passes the subtree to wildcard observers and observes replacement of parent 
   expect(seen).toEqual([[{ name: 'next' }, 'next'], 'next', [{ name: 'last' }, 'last'], 'last']);
 });
 
-it('preserves string values that resemble JSON when using synchronous storage', () => {
+it('shares one Expo store between sync and async calls, preserving JSON-like strings', async () => {
   const { compile } = loadRuntimeModules();
-  class MMKV {
-    data = new Map<string, string>();
-    set(key: string, val: string) {
-      this.data.set(key, val);
-    }
-    getString(key: string) {
-      return this.data.get(key);
-    }
-  }
-  const storage = compile(getRuntimeTemplate('adapters/storage-sync').content, {
-    'react-native-mmkv': { MMKV },
+  const data = new Map<string, string>();
+  const set = (key: string, value: string) => {
+    data.set(key, value);
+  };
+  const get = (key: string) => data.get(key) ?? null;
+  const storage = compile(getRuntimeTemplate('adapters/storage').content, {
+    'expo-sqlite/kv-store': {
+      __esModule: true,
+      default: {
+        getItemSync: get,
+        setItemSync: set,
+        getItem: get,
+        setItem: set,
+        removeItemSync: (key: string) => data.delete(key),
+      },
+    },
   }) as {
+    wxSetStorage(options: object): Promise<void>;
+    wxGetStorage(options: object): Promise<void>;
+    wxRemoveStorageSync(key: string): void;
     wxSetStorageSync(key: string, value: unknown): void;
     wxGetStorageSync(key: string): unknown;
   };
   for (const value of ['123', 'null', 'true', '{"x":1}', { x: 1 }, 123]) {
     storage.wxSetStorageSync('k', value);
+    const results: unknown[] = [];
+    await storage.wxGetStorage({
+      key: 'k',
+      success: (result: { data: unknown }) => results.push(result.data),
+    });
+    expect(results).toEqual([value]);
+    storage.wxRemoveStorageSync('k');
+    expect(storage.wxGetStorageSync('k')).toBe('');
+    await storage.wxSetStorage({ key: 'k', data: value });
     expect(storage.wxGetStorageSync('k')).toEqual(value);
   }
 });

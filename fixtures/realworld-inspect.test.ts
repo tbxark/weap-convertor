@@ -107,14 +107,14 @@ describe('Real-World MiniProgram Patterns, SourceMaps & native Flag', () => {
 
     const res = await compileProject(
       { root: 'shop-app', fs },
-      { migration: 'project', mode: 'strict', profile: 'expo' },
+      { migration: 'project', mode: 'strict' },
     );
 
     expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
     expect(res.status).toBe('success');
     expect(res.manifest.dependencies).toMatchObject({
       '@react-native-community/slider': '5.2.1',
-      'react-native-mmkv': '^3.2.0',
+      'expo-sqlite': '~58.0.19',
     });
 
     const orderTypes = String(

@@ -9,14 +9,15 @@ import type {
 } from './ir.js';
 import type { CompilationContext } from './context.js';
 import type { Diagnostic } from './diagnostics.js';
+import type { ConvertArtifact } from './convert.js';
 
 export type MigrationMode = 'view' | 'component' | 'project';
 export type Strictness = 'strict' | 'best-effort';
 export type StateMode = 'auto' | 'hooks' | 'store';
 export type TargetPlatform = 'react-native' | (string & {});
-export type TargetProfile = 'expo' | 'bare' | 'integration';
 export type RpxMode = 'responsive' | 'fixed' | 'prop';
 export type EventMode = 'wxml-subset' | 'native';
+export type MigrationStrategy = 'compat' | 'native';
 
 export interface SourceFile {
   path: string;
@@ -65,12 +66,17 @@ export interface CompileOptions {
   mode: Strictness;
   stateMode: StateMode;
   target: TargetPlatform;
-  profile: TargetProfile;
   designWidth: number;
   rpxMode: RpxMode;
   fixedWidth?: number;
   pxScale: number;
   eventMode: EventMode;
+  /**
+   * `compat` (default) lowers WeChat semantics onto the generated Runtime. `native` emits React
+   * and React Navigation code where it is provably equivalent and keeps the Runtime elsewhere,
+   * reporting each remaining module as a `strategy.compat` task.
+   */
+  strategy?: MigrationStrategy;
   fs?: VirtualFileSystem;
   plugins?: CompilerPlugin[];
   targets?: TargetBackend[];
@@ -121,6 +127,10 @@ export interface ManifestFileRecord {
 
 export interface CompilationManifest {
   schemaVersion: 2;
+  /** Entry relative to the compiler's virtual filesystem, absent in older v2 manifests. */
+  entry?: string;
+  /** Unit scope of a `convert` candidate. Absent for whole compilations. */
+  unit?: { id: string; kind: string; emit: string; deps: string; part?: string };
   irVersion: 2;
   compilerVersion: string;
   upstreamRef: string;
@@ -129,7 +139,6 @@ export interface CompilationManifest {
   migration: MigrationMode;
   mode: Strictness;
   target: TargetPlatform;
-  profile: TargetProfile;
   sourceToTarget: Record<string, string[]>;
   generatedFiles: ManifestFileRecord[];
   contracts: Record<string, ComponentContract>;
@@ -248,7 +257,16 @@ export interface TargetEmitProjectContext {
   componentRules: ReadonlyMap<string, ComponentRule>;
   stylePropertyRules: ReadonlyMap<string, StylePropertyRule>;
   apiRules: ReadonlyMap<string, ApiRule>;
+  /** Emit the application shell when `project.appConfig` is set. Defaults to true. */
+  scaffold?: boolean;
+  /** Script modules to convert even when no unit imports them, relative to the VFS root. */
+  moduleEntries?: string[];
 }
+
+export type TargetFragment = Omit<
+  Extract<ConvertArtifact, { emit: 'fragment' }>,
+  'emit' | 'part' | 'sha256' | 'path'
+>;
 
 export interface TargetApiCapability {
   support: string;
@@ -273,6 +291,12 @@ export interface TargetBackend {
   emitComponent(input: TargetEmitComponentContext): Promise<TargetEmitResult>;
   emitProject?(input: TargetEmitProjectContext): Promise<TargetEmitResult>;
   validateGeneratedFile?(file: GeneratedFile, ctx: CompilationContext): void;
+  /** Module specifiers a generated file imports, used to compute a unit's file closure. */
+  listImports?(file: GeneratedFile): string[];
+  /** Extracts an embeddable fragment from one generated file. */
+  createFragment?(file: GeneratedFile): TargetFragment | undefined;
+  /** Minimal empty host app for incremental migration into a new directory. */
+  createHostShell?(input: { projectName: string }): Promise<GeneratedFile[]>;
 }
 
 export interface StageCache {
