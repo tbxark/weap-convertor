@@ -21,7 +21,7 @@
   "dependencies": {
     "@weapp-convertor/core": "workspace:*",
     "@weapp-convertor/compiler": "workspace:*",
-    "fflate": "0.8.2"
+    "fflate": "0.8.3"
   },
   "private": true
 }
