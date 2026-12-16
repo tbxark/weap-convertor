@@ -116,19 +116,27 @@ export async function runHostIntegration({ ROOT, CLI_BIN, TSC_BIN, MP_EXAMPLE, T
   await edit(expo, 'App.tsx', (text) =>
     [
       "import { CommonActions, StackActions } from '@react-navigation/native';",
-      "import { registerNavigatorBridge } from './src/generated/runtime/adapters/navigation';",
-      text,
+      "import { flushNavigatorBridge, registerNavigatorBridge } from './src/generated/runtime/adapters/navigation';",
+      text.replace(
+        '<NavigationContainer ref={navigationRef}>',
+        '<NavigationContainer ref={navigationRef} onReady={flushNavigatorBridge}>',
+      ),
       `registerNavigatorBridge({
-  navigate: (route, params) => navigationRef.isReady() && navigationRef.dispatch(StackActions.push(route, params)),
-  replace: (route, params) => navigationRef.isReady() && navigationRef.dispatch(StackActions.replace(route, params)),
+  isReady: () => navigationRef.isReady(),
+  navigate: (route, params) => navigationRef.dispatch(StackActions.push(route, params)),
+  replace: (route, params) => navigationRef.dispatch(StackActions.replace(route, params)),
   goBack: (delta) => {
     for (let i = 0; i < delta && navigationRef.canGoBack(); i++) navigationRef.goBack();
   },
-  switchTab: (route) => navigationRef.isReady() && navigationRef.dispatch(CommonActions.navigate({ name: route })),
-  reLaunch: (route, params) => navigationRef.isReady() && navigationRef.resetRoot({ index: 0, routes: [{ name: route, params }] }),
+  switchTab: (route) => navigationRef.dispatch(CommonActions.navigate({ name: route })),
+  reLaunch: (route, params) => navigationRef.resetRoot({ index: 0, routes: [{ name: route, params }] }),
 });
 `,
     ].join('\n'),
+  );
+  assert.match(
+    await fs.readFile(path.join(expo, 'App.tsx'), 'utf8'),
+    /onReady=\{flushNavigatorBridge\}/,
   );
   await typecheck(expo, 'Expo host with the compat home page');
   await accept(expo, expoHome.candidate, (p) => (p.endsWith('.map') ? undefined : [p]));

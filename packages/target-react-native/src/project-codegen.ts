@@ -219,7 +219,7 @@ export async function generateProjectScaffold(
     ...(tabRoutes.length > 0
       ? ["import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';"]
       : []),
-    "import { registerNavigatorBridge } from '../runtime/adapters/navigation';",
+    "import { flushNavigatorBridge, registerNavigatorBridge } from '../runtime/adapters/navigation';",
     ...screenImports,
     '',
     'export type RootStackParamList = Record<string, Record<string, string> | undefined>;',
@@ -258,6 +258,7 @@ export async function generateProjectScaffold(
   navLines.push('export function AppNavigator() {');
   navLines.push('  useEffect(() => {');
   navLines.push('    registerNavigatorBridge({');
+  navLines.push('      isReady: () => navigationRef.isReady(),');
   navLines.push(
     "      pages() { return navigationRef.isReady() ? (navigationRef.getRootState()?.routes??[]).map(r => ({ route: r.name==='__tabs__' ? r.state?.routes[r.state.index??0]?.name??r.name:r.name, options: r.params })) : []; },",
   );
@@ -292,7 +293,7 @@ export async function generateProjectScaffold(
   navLines.push('  }, []);');
   navLines.push('');
   navLines.push('  return (');
-  navLines.push('    <NavigationContainer ref={navigationRef}>');
+  navLines.push('    <NavigationContainer ref={navigationRef} onReady={flushNavigatorBridge}>');
   navLines.push(
     initialRouteName
       ? `      <Stack.Navigator initialRouteName=${JSON.stringify(initialRouteName)}>`

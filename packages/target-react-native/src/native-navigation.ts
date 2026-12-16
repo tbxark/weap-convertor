@@ -1,8 +1,7 @@
 /**
  * Lowers static wx navigation calls to React Navigation for the native strategy. The dispatched
- * actions match what the compat bridge dispatches once it is registered. One difference is
- * intended: a call made before the bridge exists (an entry page's first onLoad) is dropped by the
- * compat bridge but navigates natively, as it does in WeChat.
+ * actions match what the compat bridge dispatches, including calls made before the bridge is
+ * ready, which the bridge queues.
  */
 import * as t from '@babel/types';
 import type { RouteIR } from '@weapp-convertor/core';

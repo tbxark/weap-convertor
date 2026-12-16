@@ -1649,6 +1649,8 @@ export function wxShowModal(options: {
 
 const ADAPTER_NAVIGATION_TS = `export function currentPages(){return bridge?.pages?.()??[];}
 export interface NavigatorBridge {
+  /** False while the navigation container is not ready; calls are queued until it is. */
+  isReady?(): boolean;
   pages?():ReadonlyArray<{readonly route:string;readonly options:unknown}>;
   navigate(routeId: string, params: Record<string, string>): void;
   replace(routeId: string, params: Record<string, string>): void;
@@ -1657,10 +1659,48 @@ export interface NavigatorBridge {
   reLaunch(routeId: string, params: Record<string, string>): void;
 }
 
-let bridge: NavigatorBridge | null = null;
+interface NavigationCallbacks {
+  success?: () => void;
+  fail?: (err: { errMsg: string }) => void;
+  complete?: () => void;
+}
 
+let bridge: NavigatorBridge | null = null;
+const pending: Array<(target: NavigatorBridge) => void> = [];
+const ready = (target: NavigatorBridge | null): target is NavigatorBridge =>
+  target !== null && (target.isReady?.() ?? true);
+
+/**
+ * Calls made before the bridge is registered and ready (an entry page's first onLoad) run in
+ * order once it is, like WeChat, instead of being dropped. Callbacks fire when the call runs.
+ */
 export function registerNavigatorBridge(next: NavigatorBridge): void {
   bridge = next;
+  flushNavigatorBridge();
+}
+
+/** Runs queued calls; call it from NavigationContainer's onReady. */
+export function flushNavigatorBridge(): void {
+  while (pending.length > 0 && ready(bridge)) pending.shift()!(bridge);
+}
+
+function perform(name: string, options: NavigationCallbacks | undefined, run: (target: NavigatorBridge) => void): void {
+  const execute = (target: NavigatorBridge) => {
+    let errMsg: string | null = null;
+    try {
+      run(target);
+    } catch (err) {
+      errMsg = \`\${name}:fail \${err instanceof Error ? err.message : String(err)}\`;
+    }
+    try {
+      if (!errMsg) options?.success?.();
+      else options?.fail?.({ errMsg });
+    } finally {
+      options?.complete?.();
+    }
+  };
+  if (pending.length === 0 && ready(bridge)) execute(bridge);
+  else pending.push(execute);
 }
 
 export function parseWechatUrl(rawUrl: string): { routeId: string; params: Record<string, string> } {
@@ -1683,114 +1723,37 @@ export function parseWechatUrl(rawUrl: string): { routeId: string; params: Recor
   return { routeId, params };
 }
 
-export function wxNavigateTo(options: {
-  url: string;
-  success?: () => void;
-  fail?: (err: { errMsg: string }) => void;
-  complete?: () => void;
-}): void {
-  let errMsg: string | null = null;
-  try {
-    if (!bridge) throw new Error('Navigator bridge not registered');
+export function wxNavigateTo(options: { url: string } & NavigationCallbacks): void {
+  perform('navigateTo', options, (target) => {
     const { routeId, params } = parseWechatUrl(options.url);
-    bridge.navigate(routeId, params);
-  } catch (err) {
-    errMsg = \`navigateTo:fail \${err instanceof Error ? err.message : String(err)}\`;
-  }
-  try {
-    if (!errMsg) options.success?.();
-    else options.fail?.({ errMsg });
-  } finally {
-    options.complete?.();
-  }
+    target.navigate(routeId, params);
+  });
 }
 
-export function wxRedirectTo(options: {
-  url: string;
-  success?: () => void;
-  fail?: (err: { errMsg: string }) => void;
-  complete?: () => void;
-}): void {
-  let errMsg: string | null = null;
-  try {
-    if (!bridge) throw new Error('Navigator bridge not registered');
+export function wxRedirectTo(options: { url: string } & NavigationCallbacks): void {
+  perform('redirectTo', options, (target) => {
     const { routeId, params } = parseWechatUrl(options.url);
-    bridge.replace(routeId, params);
-  } catch (err) {
-    errMsg = \`redirectTo:fail \${err instanceof Error ? err.message : String(err)}\`;
-  }
-  try {
-    if (!errMsg) options.success?.();
-    else options.fail?.({ errMsg });
-  } finally {
-    options.complete?.();
-  }
+    target.replace(routeId, params);
+  });
 }
 
-export function wxNavigateBack(options?: {
-  delta?: number;
-  success?: () => void;
-  fail?: (err: { errMsg: string }) => void;
-  complete?: () => void;
-}): void {
-  let errMsg: string | null = null;
-  try {
-    if (!bridge) throw new Error('Navigator bridge not registered');
-    const delta = Math.max(1, Math.floor(options?.delta ?? 1));
-    bridge.goBack(delta);
-  } catch (err) {
-    errMsg = \`navigateBack:fail \${err instanceof Error ? err.message : String(err)}\`;
-  }
-  try {
-    if (!errMsg) options?.success?.();
-    else options?.fail?.({ errMsg });
-  } finally {
-    options?.complete?.();
-  }
+export function wxNavigateBack(options?: { delta?: number } & NavigationCallbacks): void {
+  perform('navigateBack', options, (target) => {
+    target.goBack(Math.max(1, Math.floor(options?.delta ?? 1)));
+  });
 }
 
-export function wxSwitchTab(options: {
-  url: string;
-  success?: () => void;
-  fail?: (err: { errMsg: string }) => void;
-  complete?: () => void;
-}): void {
-  let errMsg: string | null = null;
-  try {
-    if (!bridge) throw new Error('Navigator bridge not registered');
-    const { routeId } = parseWechatUrl(options.url);
-    bridge.switchTab(routeId);
-  } catch (err) {
-    errMsg = \`switchTab:fail \${err instanceof Error ? err.message : String(err)}\`;
-  }
-  try {
-    if (!errMsg) options.success?.();
-    else options.fail?.({ errMsg });
-  } finally {
-    options.complete?.();
-  }
+export function wxSwitchTab(options: { url: string } & NavigationCallbacks): void {
+  perform('switchTab', options, (target) => {
+    target.switchTab(parseWechatUrl(options.url).routeId);
+  });
 }
 
-export function wxReLaunch(options: {
-  url: string;
-  success?: () => void;
-  fail?: (err: { errMsg: string }) => void;
-  complete?: () => void;
-}): void {
-  let errMsg: string | null = null;
-  try {
-    if (!bridge) throw new Error('Navigator bridge not registered');
+export function wxReLaunch(options: { url: string } & NavigationCallbacks): void {
+  perform('reLaunch', options, (target) => {
     const { routeId, params } = parseWechatUrl(options.url);
-    bridge.reLaunch(routeId, params);
-  } catch (err) {
-    errMsg = \`reLaunch:fail \${err instanceof Error ? err.message : String(err)}\`;
-  }
-  try {
-    if (!errMsg) options.success?.();
-    else options.fail?.({ errMsg });
-  } finally {
-    options.complete?.();
-  }
+    target.reLaunch(routeId, params);
+  });
 }
 `;
 

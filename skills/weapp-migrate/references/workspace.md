@@ -132,28 +132,33 @@ updated mapping to keep `status.runtime` accurate. Fragment and IR candidates re
   Navigation: register screens in `src/navigation/screens.tsx` by page path, for example
   `{ name: 'pages/home/index', component: PagesHomeIndex }`. `src/navigation/ref.ts` exports
   `navigationRef`.
-- Compat pages navigate through the Runtime bridge, which the host registers once. In an existing
-  app, translate page paths to the app's route names inside the bridge:
+- Compat pages navigate through the Runtime bridge, which the host registers once. Calls made
+  before the bridge is ready, such as a redirect in the entry page's first `onLoad`, are queued
+  and run once `isReady()` is true. Pass `flushNavigatorBridge` to `onReady` so they run as soon
+  as the container is ready. In an existing app, translate page paths to the app's route names
+  inside the bridge:
 
-```ts
+```tsx
 import { CommonActions, StackActions } from '@react-navigation/native';
-import { registerNavigatorBridge } from './src/generated/runtime/adapters/navigation';
+import {
+  flushNavigatorBridge,
+  registerNavigatorBridge,
+} from './src/generated/runtime/adapters/navigation';
 import { navigationRef } from './src/navigation/ref';
 
 registerNavigatorBridge({
-  navigate: (route, params) =>
-    navigationRef.isReady() && navigationRef.dispatch(StackActions.push(route, params)),
-  replace: (route, params) =>
-    navigationRef.isReady() && navigationRef.dispatch(StackActions.replace(route, params)),
+  isReady: () => navigationRef.isReady(),
+  navigate: (route, params) => navigationRef.dispatch(StackActions.push(route, params)),
+  replace: (route, params) => navigationRef.dispatch(StackActions.replace(route, params)),
   goBack: (delta) => {
     for (let i = 0; i < delta && navigationRef.canGoBack(); i++) navigationRef.goBack();
   },
-  switchTab: (route) =>
-    navigationRef.isReady() && navigationRef.dispatch(CommonActions.navigate({ name: route })),
+  switchTab: (route) => navigationRef.dispatch(CommonActions.navigate({ name: route })),
   reLaunch: (route, params) =>
-    navigationRef.isReady() &&
     navigationRef.resetRoot({ index: 0, routes: [{ name: route, params }] }),
 });
+
+// <NavigationContainer ref={navigationRef} onReady={flushNavigatorBridge}>
 ```
 
 - Native pages dispatch `StackActions.push('<page path>', params)` themselves; rename the route

@@ -225,6 +225,51 @@ describe('@weapp-convertor/runtime templates', () => {
     ]);
   });
 
+  it('queues navigation until the bridge is registered and ready, then runs it in order', () => {
+    const { compile } = loadRuntimeModules();
+    type Callbacks = { success?: () => void; fail?: (e: { errMsg: string }) => void };
+    const nav = compile(getRuntimeTemplate('adapters/navigation').content, {}) as {
+      registerNavigatorBridge: (b: Record<string, unknown>) => void;
+      flushNavigatorBridge: () => void;
+      wxRedirectTo: (o: { url: string } & Callbacks) => void;
+      wxNavigateTo: (o: { url: string } & Callbacks) => void;
+      wxNavigateBack: (o?: { delta?: number } & Callbacks) => void;
+    };
+    const log: string[] = [];
+    // An entry page's first onLoad runs before the host registers the bridge.
+    nav.wxRedirectTo({ url: '/pages/login/index?from=a%20b', success: () => log.push('ok:1') });
+    nav.wxNavigateTo({ url: '/pages/x/index', fail: (e) => log.push(e.errMsg) });
+    expect(log).toEqual([]);
+
+    let isReady = false;
+    nav.registerNavigatorBridge({
+      isReady: () => isReady,
+      navigate: (route: string) => {
+        log.push('push:' + route);
+        throw new Error('no such route');
+      },
+      replace: (route: string, params: Record<string, string>) =>
+        log.push('replace:' + route + ':' + params.from),
+      goBack: (delta: number) => log.push('back:' + delta),
+    });
+    // Registered but the container is not ready yet: still queued.
+    nav.wxNavigateBack({ delta: 2 });
+    expect(log).toEqual([]);
+
+    isReady = true;
+    nav.flushNavigatorBridge();
+    expect(log).toEqual([
+      'replace:pages/login/index:a b',
+      'ok:1',
+      'push:pages/x/index',
+      'navigateTo:fail no such route',
+      'back:2',
+    ]);
+    // Once ready, calls run immediately.
+    nav.wxNavigateBack();
+    expect(log.at(-1)).toBe('back:1');
+  });
+
   it('supports escaped data paths and triggers observers + propertyObservers on updateProps', () => {
     const { pathMod, stateMod } = loadRuntimeModules();
     expect(pathMod.parseDataPath('cfg.a\\.b[0]')).toEqual(['cfg', 'a.b', 0]);
