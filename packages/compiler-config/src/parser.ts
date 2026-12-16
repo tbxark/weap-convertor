@@ -196,6 +196,7 @@ export function parseComponentConfig(
 
   const data = res.data;
   const usingComponents: Record<string, string> = {};
+  const localComponentTags: string[] = [];
   for (const [tag, ref] of Object.entries(data.usingComponents ?? {})) {
     const resolved = resolveComponentRefPath(normFile, ref, ctx.options.resolveAlias, ctx);
     if (!ref.startsWith('plugin://') && hasPathTraversal(resolved)) {
@@ -209,6 +210,8 @@ export function parseComponentConfig(
       });
       continue;
     }
+    if (ref.startsWith('.') || ref.startsWith('/') || applyResolveAlias(ref, ctx.aliases).matched)
+      localComponentTags.push(tag);
     usingComponents[tag] = resolved;
   }
 
@@ -222,6 +225,7 @@ export function parseComponentConfig(
   return {
     component: Boolean(data.component),
     usingComponents,
+    localComponentTags,
     ...(data.componentPlaceholder !== undefined
       ? { componentPlaceholder: data.componentPlaceholder }
       : {}),
@@ -349,7 +353,7 @@ export function parseAppConfig(
 
   for (const rawPage of data.pages) {
     const pagePath = normalizePosixPath(rawPage);
-    if (hasPathTraversal(pagePath)) {
+    if (pagePath === '.' || pagePath.startsWith('/') || hasPathTraversal(pagePath)) {
       ctx.addDiagnostic({
         code: DiagnosticCodes.PATH_ESCAPE,
         severity: 'error',
@@ -385,7 +389,7 @@ export function parseAppConfig(
   const subPackages: AppConfigIR['subPackages'] = [];
   for (const sub of rawSubs) {
     const rootNorm = normalizePosixPath(sub.root);
-    if (hasPathTraversal(rootNorm)) {
+    if (rootNorm === '.' || rootNorm.startsWith('/') || hasPathTraversal(rootNorm)) {
       ctx.addDiagnostic({
         code: DiagnosticCodes.PATH_ESCAPE,
         severity: 'error',
@@ -402,6 +406,17 @@ export function parseAppConfig(
       pages: sub.pages.map((p) => normalizePosixPath(p)),
     });
     for (const subPage of sub.pages) {
+      if (hasPathTraversal(subPage) || normalizePosixPath(subPage).startsWith('/')) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.PATH_ESCAPE,
+          severity: 'error',
+          blocking: true,
+          message: 'Page escapes subpackage: ' + subPage,
+          span: { file: normFile, start: 0, end: 0 },
+          feature: 'config.subPackages',
+        });
+        continue;
+      }
       const fullPath = normalizePosixPath(`${rootNorm}/${subPage}`);
       if (seenRoutes.has(fullPath)) {
         ctx.addDiagnostic({
@@ -426,13 +441,54 @@ export function parseAppConfig(
     }
   }
 
+  if (!routes.length) {
+    ctx.addDiagnostic({
+      code: DiagnosticCodes.INVALID_CONFIG,
+      severity: 'error',
+      blocking: true,
+      message: 'app.json must define at least one page',
+      span: { file: normFile, start: 0, end: 0 },
+      feature: 'config.pages',
+    });
+  }
+  const seenTabs = new Set<string>();
+  for (const item of data.tabBar?.list ?? []) {
+    const id = normalizePosixPath(item.pagePath);
+    if (!seenRoutes.has(id) || seenTabs.has(id)) {
+      ctx.addDiagnostic({
+        code: DiagnosticCodes.INVALID_CONFIG,
+        severity: 'error',
+        blocking: true,
+        message: 'Unknown or duplicate tabBar route: ' + id,
+        span: { file: normFile, start: 0, end: 0 },
+        feature: 'config.tabBar',
+      });
+    }
+    seenTabs.add(id);
+  }
+
   if (data.resolveAlias) {
     ctx.configurePathResolution(data.resolveAlias);
   }
 
   const usingComponents: Record<string, string> = {};
+  const localComponentTags: string[] = [];
   for (const [k, v] of Object.entries(data.usingComponents ?? {})) {
-    usingComponents[k] = resolveComponentRefPath(normFile, v, data.resolveAlias, ctx);
+    const resolved = resolveComponentRefPath(normFile, v, data.resolveAlias, ctx);
+    if (hasPathTraversal(resolved)) {
+      ctx.addDiagnostic({
+        code: DiagnosticCodes.PATH_ESCAPE,
+        severity: 'error',
+        blocking: true,
+        message: 'Global component escapes project root: ' + v,
+        span: { file: normFile, start: 0, end: 0 },
+        feature: 'config.usingComponents',
+      });
+      continue;
+    }
+    if (v.startsWith('.') || v.startsWith('/') || applyResolveAlias(v, ctx.aliases).matched)
+      localComponentTags.push(k);
+    usingComponents[k] = resolved;
   }
 
   const normalizedEntry = data.entryPagePath ? normalizePosixPath(data.entryPagePath) : undefined;
@@ -514,6 +570,7 @@ export function parseAppConfig(
         }
       : {}),
     usingComponents,
+    localComponentTags,
     permission,
     requiredPrivateInfos: data.requiredPrivateInfos ?? [],
     routes,

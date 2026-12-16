@@ -1,9 +1,12 @@
 import {
   COMPILER_VERSION,
+  toPascalCase,
   sha256,
   stableStringify,
   UPSTREAM_REF,
   type CompilationManifest,
+  type MigrationReport,
+  type MigrationTask,
   type CompileOptions,
   type ComponentIR,
   type Diagnostic,
@@ -22,6 +25,7 @@ export function buildCoverage(
   components: readonly ComponentIR[],
   diagnostics: readonly Diagnostic[],
   apiCaps: Map<string, TargetApiCapability>,
+  configFiles: readonly string[] = [],
 ): FeatureCoverage {
   const coverage: FeatureCoverage = {
     template: emptyStats(),
@@ -88,24 +92,33 @@ export function buildCoverage(
     }
   }
 
-  // Account for style/config diagnostics that weren't captured as rules
+  // Count each parsed JSON document once, regardless of the number of issues.
+  const configStatus = new Map<string, 'supported' | 'partial' | 'unsupported'>(
+    configFiles.map((file) => [file, 'supported']),
+  );
   for (const d of diagnostics) {
+    const file = d.span?.file;
+    if (file && configStatus.has(file)) {
+      if (d.severity === 'error') configStatus.set(file, 'unsupported');
+      else if (d.severity === 'warning' && configStatus.get(file) === 'supported')
+        configStatus.set(file, 'partial');
+    }
     if (d.code.startsWith('MP3') && d.severity === 'error') {
       coverage.style.detected++;
       coverage.style.unsupported++;
-    } else if (d.code.startsWith('MP5') && d.severity === 'error') {
-      coverage.config.detected++;
-      coverage.config.unsupported++;
     } else if (d.code.startsWith('MP6') && d.severity === 'error') {
       coverage.wxs.detected++;
       coverage.wxs.unsupported++;
     }
   }
 
+  coverage.config.detected = configStatus.size;
+  for (const status of configStatus.values()) coverage.config[status]++;
   return coverage;
 }
 
 export function buildManifestAndReports(opts: {
+  configFiles: readonly string[];
   inputHash: string;
   options: CompileOptions;
   components: readonly ComponentIR[];
@@ -115,7 +128,7 @@ export function buildManifestAndReports(opts: {
   sourceToTarget: Record<string, string[]>;
   assets: { source: string; target: string; kind: 'local' | 'remote'; sha256?: string }[];
   apiCaps: Map<string, TargetApiCapability>;
-}): { manifest: CompilationManifest; reportFiles: GeneratedFile[] } {
+}): { report: MigrationReport; manifest: CompilationManifest; reportFiles: GeneratedFile[] } {
   const {
     inputHash,
     options,
@@ -142,8 +155,12 @@ export function buildManifestAndReports(opts: {
       eventMode: options.eventMode,
       emitIR: options.emitIR,
       emitSourceMaps: options.emitSourceMaps,
-      tier1: Boolean(options.tier1),
+      capabilities: options.capabilities,
       styles: options.styles,
+      miniprogramRoot: options.miniprogramRoot,
+      resolveAlias: options.resolveAlias,
+      ignore: options.ignore,
+      plugins: options.plugins?.map((p) => p.name),
     }),
   );
 
@@ -173,12 +190,12 @@ export function buildManifestAndReports(opts: {
     error: diagnostics.filter((d) => d.severity === 'error').length,
     warning: diagnostics.filter((d) => d.severity === 'warning').length,
     info: diagnostics.filter((d) => d.severity === 'info').length,
-    blocking: diagnostics.filter((d) => d.blocking).length,
+    blocking: diagnostics.filter((d) => d.blocking || d.severity === 'error').length,
   };
 
   const manualTasks: string[] = [];
   for (const d of diagnostics) {
-    if (d.blocking || d.severity === 'error') {
+    if (d.blocking || d.severity === 'error' || d.code === 'MP4003') {
       manualTasks.push(`[${d.code}] ${d.message}${d.span ? ` (${d.span.file})` : ''}`);
     }
   }
@@ -188,18 +205,41 @@ export function buildManifestAndReports(opts: {
     }
   }
 
-  const coverage = buildCoverage(components, diagnostics, apiCaps);
+  const coverage = buildCoverage(components, diagnostics, apiCaps, opts.configFiles);
+
+  const sourcesByTarget = new Map<string, string[]>();
+  for (const source of Object.keys(sourceToTarget).sort()) {
+    for (const target of sourceToTarget[source]!) {
+      const sources = sourcesByTarget.get(target) ?? [];
+      sources.push(source);
+      sourcesByTarget.set(target, sources);
+    }
+  }
 
   const generatedFiles: CompilationManifest['generatedFiles'] = codeFiles.map((f) => ({
     path: f.path,
     kind: f.kind,
     sha256: sha256(f.content),
     ownership: f.path.startsWith('src/custom/') ? 'custom-seed' : 'generated',
-    sources: Object.entries(sourceToTarget)
-      .filter(([, targets]) => targets.includes(f.path))
-      .map(([src]) => src)
-      .sort(),
+    sources: sourcesByTarget.get(f.path) ?? [],
   }));
+
+  const irFiles: GeneratedFile[] = options.emitIR
+    ? components.map((comp) => ({
+        path: 'migration/ir/' + comp.id + '.json',
+        kind: 'report',
+        content: JSON.stringify(comp, null, 2) + '\n',
+      }))
+    : [];
+  for (const file of irFiles) {
+    generatedFiles.push({
+      path: file.path,
+      kind: file.kind,
+      ownership: 'generated',
+      sources: [],
+      sha256: sha256(file.content),
+    });
+  }
 
   const routes = (project?.appConfig?.routes ?? []).map((r) => ({
     routeId: r.routeId,
@@ -241,63 +281,166 @@ export function buildManifestAndReports(opts: {
     manualTasks: [...new Set(manualTasks)].sort(),
   };
 
-  const reportLines: string[] = [
-    '# weapp-convertor Migration Report',
-    '',
-    `- Target: \`${options.target}\``,
-    `- Migration Mode: \`${options.migration}\``,
-    `- Strictness: \`${options.mode}\``,
-    `- Profile: \`${options.profile}\``,
-    `- Diagnostics: ${diagnosticCounts.error} error(s), ${diagnosticCounts.warning} warning(s), ${diagnosticCounts.blocking} blocking`,
-    '',
-    '## Feature Coverage',
-    '',
-    '| Category | Detected | Supported | Partial | Manual | Unsupported |',
-    '|---|---:|---:|---:|---:|---:|',
-    `| Template | ${coverage.template.detected} | ${coverage.template.supported} | ${coverage.template.partial} | ${coverage.template.manual} | ${coverage.template.unsupported} |`,
-    `| Script | ${coverage.script.detected} | ${coverage.script.supported} | ${coverage.script.partial} | ${coverage.script.manual} | ${coverage.script.unsupported} |`,
-    `| Style | ${coverage.style.detected} | ${coverage.style.supported} | ${coverage.style.partial} | ${coverage.style.manual} | ${coverage.style.unsupported} |`,
-    `| WXS | ${coverage.wxs.detected} | ${coverage.wxs.supported} | ${coverage.wxs.partial} | ${coverage.wxs.manual} | ${coverage.wxs.unsupported} |`,
-    `| API | ${coverage.api.detected} | ${coverage.api.supported} | ${coverage.api.partial} | ${coverage.api.manual} | ${coverage.api.unsupported} |`,
-    '',
-    '## Manual Tasks',
-    '',
-    ...(manifest.manualTasks.length > 0 ? manifest.manualTasks.map((t) => `- ${t}`) : ['- None']),
-    '',
-  ];
-
+  const tasks = new Map<string, MigrationTask>();
+  for (const d of diagnostics) {
+    if (
+      d.severity === 'info' ||
+      (!d.blocking &&
+        d.severity === 'warning' &&
+        !['MP4003', 'MP1001', 'MP5001'].includes(d.code) &&
+        !d.feature?.startsWith('type.') &&
+        d.feature !== 'npm.review' &&
+        d.feature !== 'style.inline' &&
+        d.feature !== 'page.events')
+    )
+      continue;
+    const id = d.code + '-' + sha256([d.feature, d.message].join('|')).slice(0, 12);
+    const source = d.span?.file;
+    const task: MigrationTask = tasks.get(id) ?? {
+      id,
+      priority: d.blocking ? (d.feature?.includes('Payment') ? 'critical' : 'high') : 'normal',
+      blocking: d.blocking,
+      message: d.message,
+      action: d.suggestion ?? 'Review the affected implementation and re-run verification.',
+      sources: [],
+      targets: [],
+      affected: [],
+    };
+    if (d.feature?.startsWith('api.wx.'))
+      task.targets.push('src/custom/adapters/manual' + toPascalCase(d.feature.slice(7)) + '.ts');
+    if (source) {
+      task.sources.push(source + ':' + d.span!.start);
+      task.targets.push(...(sourceToTarget[source] ?? []));
+      for (const c of components) {
+        if (
+          c.source === source ||
+          c.styleDeps.includes(source) ||
+          c.source.replace(/\.wxml$/, '') === source.replace(/\.(js|ts|json)$/, '') ||
+          c.dependencies.some((dep) => dep.to === source)
+        ) {
+          task.affected.push(c.id);
+          task.targets.push(...(sourceToTarget[c.source] ?? []));
+        }
+      }
+    }
+    tasks.set(id, task);
+  }
+  for (const task of tasks.values()) {
+    for (const field of ['affected', 'targets', 'sources'] as const)
+      task[field] = [...new Set(task[field])].sort();
+  }
+  const report: MigrationReport = {
+    diagnostics,
+    tasks: [...tasks.values()].sort(
+      (a, b) => a.priority.localeCompare(b.priority) || a.id.localeCompare(b.id),
+    ),
+    units: components.map((c) => ({
+      name: c.id,
+      kind: c.kind,
+      status: diagnostics.some(
+        (d) => d.feature === 'project.discovery' && d.span?.file === c.source,
+      )
+        ? 'placeholder'
+        : Array.from(tasks.values()).some((task) => task.affected.includes(c.id))
+          ? 'partial'
+          : 'converted',
+    })),
+    checks: {
+      dependencies: 'NOT RUN',
+      syntax:
+        options.target !== 'react-native' || !codeFiles.length
+          ? 'NOT RUN'
+          : diagnostics.some((d) => d.code === 'MP7003')
+            ? 'FAIL'
+            : 'PASS',
+      imports:
+        !codeFiles.length || options.target !== 'react-native'
+          ? 'NOT RUN'
+          : diagnostics.some((d) => d.feature === 'validate.imports' || d.feature === 'asset.local')
+            ? 'FAIL'
+            : 'PASS',
+      typescript: 'NOT RUN',
+      bundle: 'NOT RUN',
+      ios: 'NOT RUN',
+      android: 'NOT RUN',
+      device: 'NOT RUN',
+    },
+    dependencies,
+    permissions,
+    coverage,
+    apiCapabilities,
+  };
   const reportFiles: GeneratedFile[] = [
     {
       path: 'migration/manifest.json',
       kind: 'report',
-      content: `${JSON.stringify(manifest, null, 2)}\n`,
+      content: JSON.stringify(manifest, null, 2) + '\n',
     },
     {
-      path: 'migration/diagnostics.json',
+      path: 'migration/report.json',
       kind: 'report',
-      content: `${JSON.stringify(diagnostics, null, 2)}\n`,
+      content: JSON.stringify(report, null, 2) + '\n',
     },
-    {
-      path: 'migration/compatibility.json',
-      kind: 'report',
-      content: `${JSON.stringify({ coverage, apiCapabilities, permissions, dependencies }, null, 2)}\n`,
-    },
-    {
-      path: 'migration/report.md',
-      kind: 'report',
-      content: reportLines.join('\n'),
-    },
+    { path: 'migration/report.md', kind: 'report', content: renderReport(report) },
+    ...irFiles,
   ];
+  return { manifest, report, reportFiles };
+}
 
-  if (options.emitIR) {
-    for (const comp of components) {
-      reportFiles.push({
-        path: `migration/ir/${comp.id}.json`,
-        kind: 'report',
-        content: `${JSON.stringify(comp, null, 2)}\n`,
-      });
-    }
+export function renderReport(report: MigrationReport): string {
+  const lines = [
+    '# Migration report',
+    ...(report.dependencies['react-native-mmkv']
+      ? ['', 'MMKV requires a native development build. Expo Go cannot load this module.']
+      : []),
+    '',
+    '## Verification',
+    '',
+    ...Object.entries(report.checks).map(([name, status]) => '- ' + name + ' — ' + status),
+    '',
+    '## Migration units',
+    '',
+  ];
+  for (const kind of new Set(report.units.map((u) => u.kind))) {
+    const units = report.units.filter((u) => u.kind === kind);
+    lines.push(
+      '- ' +
+        kind +
+        ' (' +
+        units.length +
+        ') ' +
+        ['converted', 'partial', 'placeholder']
+          .map((status) => status + ' ' + units.filter((u) => u.status === status).length)
+          .join(', '),
+    );
   }
-
-  return { manifest, reportFiles };
+  lines.push('', '## Manual tasks', '');
+  for (const task of report.tasks) {
+    lines.push(
+      '### ' + task.priority + ' · ' + task.id + (task.blocking ? ' · release blocker' : ''),
+      '',
+      task.message,
+      '',
+      task.action,
+      '',
+    );
+    for (const field of ['sources', 'targets', 'affected'] as const)
+      if (task[field].length) lines.push('- ' + field + ' — ' + task[field].join(', '));
+    lines.push('');
+  }
+  lines.push(
+    '## Dependencies',
+    '',
+    ...Object.entries(report.dependencies).map(([n, v]) => '- ' + n + ' ' + v),
+    '',
+    '## Permissions',
+    '',
+    ...report.permissions.map((p) => '- ' + p),
+    '',
+    '## Diagnostics',
+    '',
+    ...report.diagnostics.map((d) => '- ' + d.code + ' ' + d.message),
+    '',
+  );
+  return lines.join('\n');
 }

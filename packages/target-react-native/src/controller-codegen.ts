@@ -59,18 +59,25 @@ function lowerMethodStatements(
 ): { statements: t.Statement[]; deps: string[]; hasPropsRef: boolean } {
   const clonedBody = method.body.map((s) => t.cloneNode(s, true));
   const wrapper = t.file(
-    t.program([t.functionDeclaration(t.identifier('__fn__'), [], t.blockStatement(clonedBody))]),
+    t.program([
+      t.functionDeclaration(
+        t.identifier('__fn__'),
+        method.params.map((param) => t.cloneNode(param, true)),
+        t.blockStatement(clonedBody),
+      ),
+    ]),
   );
 
   const deps = new Set<string>();
   let hasPropsRef = false;
-  const wxAliases = new Set<string>(['wx']);
+  const wxAliases = new Set(['wx', ...script.apiCalls.map((call) => call.objectName)]);
 
   // Track `const self = this` aliases
   const thisAliases = new Set<string>();
   const isThis = (node: t.Node): boolean =>
     t.isThisExpression(node) || (t.isIdentifier(node) && thisAliases.has(node.name));
 
+  const touchChecks = new Map<string, t.Expression>();
   let innerFnDepth = 0;
 
   traverse(wrapper, {
@@ -98,17 +105,25 @@ function lowerMethodStatements(
         t.isThisExpression(p.node.init)
       ) {
         thisAliases.add(p.node.id.name);
-        // Replace `const self = this` initializer with dummy or remove if store
-        if (mode === 'store') {
-          p.node.init = t.objectExpression([]);
-        }
+        p.remove();
       }
     },
     CallExpression(p) {
       const callee = p.node.callee;
 
+      if (
+        t.isIdentifier(callee, { name: 'getCurrentPages' }) &&
+        !p.scope.getBinding('getCurrentPages')
+      ) {
+        usedTemplates.add('adapters/navigation');
+        const names = adapterImports.get('adapters/navigation') ?? new Set<string>();
+        names.add('currentPages');
+        adapterImports.set('adapters/navigation', names);
+        p.replaceWith(t.callExpression(t.identifier('currentPages'), []));
+        return;
+      }
       // getApp()
-      if (t.isIdentifier(callee, { name: 'getApp' })) {
+      if (t.isIdentifier(callee, { name: 'getApp' }) && !p.scope.getBinding('getApp')) {
         usesAppContext.value = true;
         usedTemplates.add('adapters/app');
         p.replaceWith(t.identifier('appInstance'));
@@ -120,11 +135,18 @@ function lowerMethodStatements(
         t.isMemberExpression(callee) &&
         t.isIdentifier(callee.object) &&
         wxAliases.has(callee.object.name) &&
+        !p.scope.getBinding(callee.object.name) &&
         !callee.computed &&
         t.isIdentifier(callee.property)
       ) {
         const apiName = `wx.${callee.property.name}`;
-        const rule = pluginApiRules?.get(apiName) ?? BUILTIN_API_RULES[apiName];
+        const builtin = BUILTIN_API_RULES[apiName];
+        const group = builtin?.capabilities[0]?.split('.')[0] ?? '';
+        const rule =
+          ctx.options.capabilities?.[apiName] === false ||
+          ctx.options.capabilities?.[group] === false
+            ? undefined
+            : (pluginApiRules?.get(apiName) ?? builtin);
         if (!rule || rule.support === 'manual' || rule.support === 'unsupported') {
           const isManual = rule?.support === 'manual';
           ctx.addDiagnostic({
@@ -140,17 +162,22 @@ function lowerMethodStatements(
             blocking: true,
           });
           if (ctx.options.mode === 'best-effort') {
-            usedTemplates.add('adapters/unsupported');
-            const set = adapterImports.get('adapters/unsupported') ?? new Set();
-            set.add('unsupportedCapability');
-            adapterImports.set('adapters/unsupported', set);
-            p.replaceWith(
-              t.callExpression(t.identifier('unsupportedCapability'), [t.stringLiteral(apiName)]),
-            );
+            const helper = 'manual' + toPascalCase(callee.property.name);
+            const key = '../../custom/adapters/' + helper;
+            adapterImports.set(key, new Set([helper]));
+            p.node.callee = t.identifier(helper);
           }
+          if (!rule)
+            usedCapabilities.set(apiName, {
+              rule: { name: apiName, support: 'manual', capabilities: [], dependencies: {} },
+              count: (usedCapabilities.get(apiName)?.count ?? 0) + 1,
+            });
           if (rule) {
             const existing = usedCapabilities.get(apiName);
-            usedCapabilities.set(apiName, { rule, count: (existing?.count ?? 0) + 1 });
+            usedCapabilities.set(apiName, {
+              rule: { ...rule, dependencies: {} },
+              count: (existing?.count ?? 0) + 1,
+            });
           }
           return;
         }
@@ -158,6 +185,14 @@ function lowerMethodStatements(
         const existing = usedCapabilities.get(apiName);
         usedCapabilities.set(apiName, { rule, count: (existing?.count ?? 0) + 1 });
 
+        if (rule.importFrom && rule.helperCall) {
+          const key = 'external:' + rule.importFrom;
+          const names = adapterImports.get(key) ?? new Set<string>();
+          names.add(rule.helperCall);
+          adapterImports.set(key, names);
+          p.node.callee = t.identifier(rule.helperCall);
+          return;
+        }
         if (rule.adapterTemplate && rule.helperCall) {
           const tplId = rule.adapterTemplate as RuntimeTemplateId;
           usedTemplates.add(tplId);
@@ -300,6 +335,32 @@ function lowerMethodStatements(
       }
     },
     MemberExpression(p) {
+      const { object, property } = p.node;
+      if (
+        innerFnDepth === 0 &&
+        t.isIdentifier(property) &&
+        t.isMemberExpression(object) &&
+        object.computed &&
+        t.isNumericLiteral(object.property, { value: 0 }) &&
+        t.isMemberExpression(object.object) &&
+        t.isIdentifier(object.object.object, { name: method.paramNames[0] ?? '' }) &&
+        t.isIdentifier(object.object.property) &&
+        ['touches', 'changedTouches'].includes(object.object.property.name)
+      ) {
+        touchChecks.set(object.object.property.name, t.cloneNode(object));
+      }
+      if (t.matchesPattern(p.node, 'wx.env.USER_DATA_PATH') && !p.scope.getBinding('wx')) {
+        const rule = pluginApiRules?.get('wx.env.USER_DATA_PATH');
+        if (rule?.support === 'adapter') {
+          usedTemplates.add('adapters/transfer');
+          const set = adapterImports.get('adapters/transfer') ?? new Set<string>();
+          set.add('USER_DATA_PATH');
+          adapterImports.set('adapters/transfer', set);
+          usedCapabilities.set(rule.name, { rule, count: 1 });
+          p.replaceWith(t.identifier('USER_DATA_PATH'));
+          return;
+        }
+      }
       if (innerFnDepth > 0 && t.isThisExpression(p.node.object)) return;
 
       // this.data.foo -> store.read().foo (store) or foo / props.foo (hooks)
@@ -378,6 +439,8 @@ function lowerMethodStatements(
   }
 
   const fnDecl = wrapper.program.body[0] as t.FunctionDeclaration;
+  for (const touch of touchChecks.values())
+    fnDecl.body.body.unshift(t.ifStatement(t.unaryExpression('!', touch), t.returnStatement()));
   return {
     statements: fnDecl.body.body,
     deps: [...deps].sort(),
@@ -386,22 +449,19 @@ function lowerMethodStatements(
 }
 
 function buildEventTypeAnnotation(eventParamType: string | undefined): t.TSType {
-  if (eventParamType === 'WxmlEvent<{ value: string }>') {
+  const valueTypes: Record<string, t.TSType> = {
+    'WxmlEvent<{ value: string }>': t.tsStringKeyword(),
+    'WxmlEvent<{ value: number }>': t.tsNumberKeyword(),
+    'WxmlEvent<{ value: boolean }>': t.tsBooleanKeyword(),
+    'WxmlEvent<{ value: string[] }>': t.tsArrayType(t.tsStringKeyword()),
+  };
+  const valueType = eventParamType && valueTypes[eventParamType];
+  if (valueType) {
     return t.tsTypeReference(
       t.identifier('WxmlEvent'),
       t.tsTypeParameterInstantiation([
         t.tsTypeLiteral([
-          t.tsPropertySignature(t.identifier('value'), t.tsTypeAnnotation(t.tsStringKeyword())),
-        ]),
-      ]),
-    );
-  }
-  if (eventParamType === 'WxmlEvent<{ value: boolean }>') {
-    return t.tsTypeReference(
-      t.identifier('WxmlEvent'),
-      t.tsTypeParameterInstantiation([
-        t.tsTypeLiteral([
-          t.tsPropertySignature(t.identifier('value'), t.tsTypeAnnotation(t.tsBooleanKeyword())),
+          t.tsPropertySignature(t.identifier('value'), t.tsTypeAnnotation(valueType)),
         ]),
       ]),
     );
@@ -465,16 +525,16 @@ export async function generateControllerAndIndex(opts: {
 
     const containerPropsType =
       ctx.options.rpxMode === 'prop'
-        ? `Omit<${pascal}ViewProps, 'styles'> & { layoutWidth?: number }`
-        : `Omit<${pascal}ViewProps, 'styles'>`;
+        ? `Omit<${pascal}ViewProps, 'styles' | 'layoutWidth'> & { layoutWidth?: number }`
+        : `Omit<${pascal}ViewProps, 'styles' | 'layoutWidth'>`;
 
     const lines = [
       ...imports,
       '',
       `export default function ${pascal}(props: ${containerPropsType}) {`,
-      ...(usesWindowDimensions ? ['  const { width } = useWindowDimensions();'] : []),
-      `  const styles = useMemo(() => createStyles(${widthSource}), [${usesWindowDimensions ? 'width' : ctx.options.rpxMode === 'prop' ? 'props.layoutWidth' : ''}]);`,
-      `  return <${pascal}View data={props.data} handlers={props.handlers} styles={styles}${hasSlots ? ' children={props.children}' : ''}${component.config.externalClasses.length > 0 ? ' externalStyles={props.externalStyles}' : ''} />;`,
+      ...(usesWindowDimensions ? ['  const { width,height } = useWindowDimensions();'] : []),
+      `  const styles = useMemo(() => createStyles(${widthSource}${usesWindowDimensions ? ', height' : ''}), [${usesWindowDimensions ? 'width, height' : ctx.options.rpxMode === 'prop' ? 'props.layoutWidth' : ''}]);`,
+      `  return <${pascal}View {...props} styles={styles} layoutWidth={${widthSource}} />;`,
       '}',
       '',
     ];
@@ -560,15 +620,75 @@ export async function generateControllerAndIndex(opts: {
   };
 
   const emitMountEffects = (targetReactHooks: Set<string>, mode: 'hooks' | 'store'): boolean => {
-    const mountLifecycles = script.lifecycle.filter((l) =>
+    let takesProps = false;
+    const pageEvents = script.lifecycle.filter(
+      (l) =>
+        ctx.options.migration === 'project' &&
+        (l.phase === 'pageLifetime' ||
+          (component.kind === 'page' &&
+            ['onLoad', 'onShow', 'onReady', 'onHide', 'onUnload', 'onResize'].includes(l.name))),
+    );
+    if (pageEvents.length) {
+      adapterImports.set('adapters/lifecycle', new Set(['usePageLifecycle']));
+      usedRuntimeTemplates.add('adapters/lifecycle');
+      const callbacks = pageEvents.map((lc) => {
+        const name = lc.phase === 'pageLifetime' ? 'on' + toPascalCase(lc.name) : lc.name;
+        const lowered = lowerMethodStatements(
+          lc.method,
+          script,
+          mode,
+          ctx,
+          pluginApiRules,
+          adapterImports,
+          usedRuntimeTemplates,
+          usedCapabilities,
+          needsWxmlEventType,
+          usesAppContext,
+          propNames,
+          stateNames,
+          methodNames,
+        );
+        if (lowered.hasPropsRef) takesProps = true;
+        const param = lc.method.paramNames[0];
+        if (name === 'onLoad' && param) {
+          takesProps = true;
+          const route = t.optionalMemberExpression(
+            t.identifier('props'),
+            t.identifier('route'),
+            false,
+            true,
+          );
+          const params = t.optionalMemberExpression(route, t.identifier('params'), false, true);
+          lowered.statements.unshift(
+            t.variableDeclaration('const', [
+              t.variableDeclarator(
+                t.identifier(param),
+                t.logicalExpression('??', params, t.objectExpression([])),
+              ),
+            ]),
+          );
+        }
+        return t.objectProperty(
+          t.identifier(name),
+          t.arrowFunctionExpression(
+            name === 'onResize' && param ? [t.identifier(param)] : [],
+            t.blockStatement(lowered.statements),
+            lc.method.async,
+          ),
+        );
+      });
+      hookStatements.push(
+        t.expressionStatement(
+          t.callExpression(t.identifier('usePageLifecycle'), [t.objectExpression(callbacks)]),
+        ),
+      );
+    }
+    const remaining = script.lifecycle.filter((l) => !pageEvents.includes(l));
+    const mountLifecycles = remaining.filter((l) =>
       ['attached', 'onLoad', 'ready', 'onReady', 'created'].includes(l.name),
     );
-    const unmountLifecycles = script.lifecycle.filter((l) =>
-      ['detached', 'onUnload'].includes(l.name),
-    );
-    if (mountLifecycles.length === 0 && unmountLifecycles.length === 0) return false;
-
-    let takesProps = false;
+    const unmountLifecycles = remaining.filter((l) => ['detached', 'onUnload'].includes(l.name));
+    if (mountLifecycles.length === 0 && unmountLifecycles.length === 0) return takesProps;
     targetReactHooks.add('useEffect');
     const mountStmts: t.Statement[] = [];
     for (const lc of mountLifecycles) {
@@ -614,7 +734,13 @@ export async function generateControllerAndIndex(opts: {
           ]),
         );
       }
-      mountStmts.push(...lowered.statements);
+      // Each lifecycle has its own locals and return value. Effects cannot return promises.
+      const run = t.arrowFunctionExpression(
+        [],
+        t.blockStatement(lowered.statements),
+        lc.method.async,
+      );
+      mountStmts.push(t.expressionStatement(t.callExpression(run, [])));
     }
 
     if (unmountLifecycles.length > 0) {
@@ -636,7 +762,12 @@ export async function generateControllerAndIndex(opts: {
           methodNames,
         );
         if (lowered.hasPropsRef) takesProps = true;
-        cleanupStmts.push(...lowered.statements);
+        const run = t.arrowFunctionExpression(
+          [],
+          t.blockStatement(lowered.statements),
+          lc.method.async,
+        );
+        cleanupStmts.push(t.expressionStatement(t.callExpression(run, [])));
       }
       mountStmts.push(
         t.returnStatement(t.arrowFunctionExpression([], t.blockStatement(cleanupStmts))),
@@ -717,7 +848,10 @@ export async function generateControllerAndIndex(opts: {
         t.variableDeclaration('const', [
           t.variableDeclarator(
             t.identifier(m.name),
-            t.callExpression(t.identifier('useCallback'), [arrow, depArray]),
+            // A later method is still in its temporal dead zone during render.
+            lowered.deps.some((dep) => methodNames.has(dep))
+              ? arrow
+              : t.callExpression(t.identifier('useCallback'), [arrow, depArray]),
           ),
         ]),
       );
@@ -824,7 +958,9 @@ export async function generateControllerAndIndex(opts: {
       hookImports.push(
         t.importDeclaration(
           [...names].sort().map((n) => t.importSpecifier(t.identifier(n), t.identifier(n))),
-          t.stringLiteral(`${runtimeRelDir}/${tplId}`),
+          t.stringLiteral(
+            tplId.startsWith('external:') ? tplId.slice(9) : `${runtimeRelDir}/${tplId}`,
+          ),
         ),
       );
     }
@@ -886,7 +1022,13 @@ export async function generateControllerAndIndex(opts: {
     ...script.properties.map((p) =>
       t.objectProperty(
         t.identifier(p.name),
-        p.initializer ? t.cloneNode(p.initializer.ast, true) : t.identifier('undefined'),
+        p.initializer
+          ? t.logicalExpression(
+              '??',
+              t.memberExpression(t.identifier('props'), t.identifier(p.name)),
+              t.cloneNode(p.initializer.ast, true),
+            )
+          : t.memberExpression(t.identifier('props'), t.identifier(p.name)),
       ),
     ),
     ...script.state.map((s) =>
@@ -1170,7 +1312,9 @@ export async function generateControllerAndIndex(opts: {
     hookImports.push(
       t.importDeclaration(
         [...names].sort().map((n) => t.importSpecifier(t.identifier(n), t.identifier(n))),
-        t.stringLiteral(`${runtimeRelDir}/${tplId}`),
+        t.stringLiteral(
+          tplId.startsWith('external:') ? tplId.slice(9) : `${runtimeRelDir}/${tplId}`,
+        ),
       ),
     );
   }
@@ -1257,24 +1401,8 @@ async function generateContainerIndex(opts: {
     hasExternalClasses ||
     opts.needsDynamicLayoutProp;
 
-  const destructuredDefaults = script.properties.map((p) => {
-    if (p.initializer) {
-      return `${p.name} = ${p.initializer.raw}`;
-    }
-    return p.name;
-  });
-  const extPropNames = component.config.externalClasses.map((c) => toExternalClassPropName(c));
-
-  let paramSig = '';
-  if (hookTakesProps) {
-    paramSig = `props: ${pascal}Props`;
-  } else if (hasProps && destructuredDefaults.length > 0) {
-    const extraDestruct = [...extPropNames, ...(hasSlots ? ['children'] : [])];
-    const suffix = extraDestruct.length > 0 ? `, ${extraDestruct.join(', ')}` : '';
-    paramSig = `{ ${destructuredDefaults.join(', ')}${suffix} }: ${pascal}Props`;
-  } else if (hasProps) {
-    paramSig = `props: ${pascal}Props`;
-  }
+  const extPropNames = component.config.externalClasses.map(toExternalClassPropName);
+  const paramSig = hookTakesProps || hasProps ? `props: ${pascal}Props` : '';
 
   const hookCall = hookTakesProps ? `use${pascal}(props)` : `use${pascal}()`;
 
@@ -1302,7 +1430,7 @@ async function generateContainerIndex(opts: {
   }
 
   if (usesWindowDimensions) {
-    lines.push('  const { width } = useWindowDimensions();');
+    lines.push('  const { width,height } = useWindowDimensions();');
   }
   const widthExpr =
     ctx.options.rpxMode === 'fixed'
@@ -1311,19 +1439,19 @@ async function generateContainerIndex(opts: {
         ? `props.layoutWidth ?? ${ctx.options.designWidth}`
         : 'width';
   const memoDep = usesWindowDimensions
-    ? 'width'
+    ? 'width, height'
     : ctx.options.rpxMode === 'prop'
       ? 'props.layoutWidth'
       : '';
-  lines.push(`  const styles = useMemo(() => createStyles(${widthExpr}), [${memoDep}]);`);
+  lines.push(
+    `  const styles = useMemo(() => createStyles(${widthExpr}${usesWindowDimensions ? ', height' : ''}), [${memoDep}]);`,
+  );
 
   const dataExpr =
     stateMode === 'hooks'
       ? `{ ${[
-          ...script.properties.map((p) =>
-            hookTakesProps
-              ? `${p.name}: props.${p.name}${p.initializer ? ` ?? ${p.initializer.raw}` : ''}`
-              : p.name,
+          ...script.properties.map(
+            (p) => `${p.name}: props.${p.name}${p.initializer ? ` ?? ${p.initializer.raw}` : ''}`,
           ),
           ...visibleHooksState.map((s) => s.name),
         ].join(', ')} }`
@@ -1331,18 +1459,15 @@ async function generateContainerIndex(opts: {
 
   const handlersExpr = `{ ${[...script.methods.map((m) => m.name), ...(usesModelBindings ? ['__setModelValue'] : [])].join(', ')} }`;
   const slotAttrs = hasSlots
-    ? hookTakesProps || destructuredDefaults.length === 0
-      ? ' children={props.children}'
-      : ' children={children}'
+    ? ' children={props.children}' +
+      (component.contract.slots.some((s) => s !== 'default') ? ' slots={props.slots}' : '')
     : '';
   const extAttrs = hasExternalClasses
-    ? hookTakesProps || destructuredDefaults.length === 0
-      ? ` externalStyles={{ ${extPropNames.map((n) => `${n}: props.${n}`).join(', ')} }}`
-      : ` externalStyles={{ ${extPropNames.join(', ')} }}`
+    ? ' externalStyles={{ ' + extPropNames.map((n) => n + ': props.' + n).join(', ') + ' }}'
     : '';
 
   lines.push(
-    `  return <${pascal}View data={${dataExpr}} handlers={${handlersExpr}} styles={styles}${slotAttrs}${extAttrs} />;`,
+    `  return <${pascal}View data={${dataExpr}} handlers={${handlersExpr}} styles={styles} layoutWidth={${widthExpr}}${slotAttrs}${extAttrs} />;`,
   );
   lines.push('}');
   lines.push('');

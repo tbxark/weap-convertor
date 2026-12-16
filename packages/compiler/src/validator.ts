@@ -1,5 +1,15 @@
 import type { CompilationContext, GeneratedFile, TargetBackend } from '@weapp-convertor/core';
 
+import { checkImports, reactNativeTarget } from '@weapp-convertor/target-react-native';
+import { createCompilationContext, normalizeCompileOptions } from '@weapp-convertor/core';
+
+export function validateNativeOutput(files: GeneratedFile[], dependencies: Record<string, string>) {
+  const ctx = createCompilationContext(normalizeCompileOptions({}, 'project'));
+  validateGeneratedFiles(files, ctx, reactNativeTarget);
+  checkImports(files, ctx, new Set(), dependencies);
+  return ctx.getDiagnostics();
+}
+
 export function validateGeneratedFiles(
   files: readonly GeneratedFile[],
   ctx: CompilationContext,

@@ -40,7 +40,17 @@ export const ConfigFileSchema = z
     eventMode: EventModeSchema.optional(),
     emitIR: z.boolean().optional(),
     emitSourceMaps: z.boolean().optional(),
-    tier1: z.boolean().optional(),
+    capabilities: z
+      .record(
+        z.string(),
+        z.union([z.boolean(), z.object({ provider: z.string().min(1) }).strict()]),
+      )
+      .optional(),
+    miniprogramRoot: z
+      .string()
+      .min(1)
+      .refine((v) => !hasPathTraversal(v) && !/^(?:[a-z]:|[\\/])/i.test(v))
+      .optional(),
     resolveAlias: z.record(z.string(), z.string()).optional(),
     styles: StylesConfigSchema.optional(),
     ignore: z.array(z.string()).optional(),
@@ -73,10 +83,9 @@ export const DEFAULT_COMPILE_OPTIONS: Omit<
   ignore: string[];
   emitIR: boolean;
   emitSourceMaps: boolean;
-  tier1: boolean;
 } = {
   migration: 'view',
-  mode: 'strict',
+  mode: 'best-effort',
   stateMode: 'auto',
   target: 'react-native',
   profile: 'expo',
@@ -86,7 +95,6 @@ export const DEFAULT_COMPILE_OPTIONS: Omit<
   eventMode: 'wxml-subset',
   emitIR: false,
   emitSourceMaps: true,
-  tier1: false,
   ignore: ['**/node_modules/**', '**/dist/**'],
 };
 
@@ -94,51 +102,22 @@ export function normalizeCompileOptions(
   partial: Partial<CompileOptions> | undefined,
   defaultMigration: CompileOptions['migration'],
 ): CompileOptions {
+  const overrides = Object.fromEntries(
+    Object.entries(partial ?? {}).filter(([, value]) => value !== undefined),
+  );
   const merged: CompileOptions = {
     ...DEFAULT_COMPILE_OPTIONS,
-    migration: partial?.migration ?? defaultMigration,
-    ...(partial?.mode !== undefined ? { mode: partial.mode } : {}),
-    ...(partial?.stateMode !== undefined ? { stateMode: partial.stateMode } : {}),
-    ...(partial?.target !== undefined ? { target: partial.target } : {}),
-    ...(partial?.profile !== undefined ? { profile: partial.profile } : {}),
-    ...(partial?.designWidth !== undefined ? { designWidth: partial.designWidth } : {}),
-    ...(partial?.rpxMode !== undefined ? { rpxMode: partial.rpxMode } : {}),
-    ...(partial?.fixedWidth !== undefined ? { fixedWidth: partial.fixedWidth } : {}),
-    ...(partial?.pxScale !== undefined ? { pxScale: partial.pxScale } : {}),
-    ...(partial?.eventMode !== undefined ? { eventMode: partial.eventMode } : {}),
-    ...(partial?.emitIR !== undefined ? { emitIR: partial.emitIR } : {}),
-    ...(partial?.emitSourceMaps !== undefined ? { emitSourceMaps: partial.emitSourceMaps } : {}),
-    ...(partial?.tier1 !== undefined ? { tier1: partial.tier1 } : {}),
-    ...(partial?.styles !== undefined ? { styles: partial.styles } : {}),
-    ...(partial?.resolveAlias !== undefined ? { resolveAlias: partial.resolveAlias } : {}),
-    ...(partial?.miniprogramRoot !== undefined ? { miniprogramRoot: partial.miniprogramRoot } : {}),
-    ...(partial?.ignore !== undefined ? { ignore: partial.ignore } : {}),
-    ...(partial?.fs !== undefined ? { fs: partial.fs } : {}),
-    ...(partial?.plugins !== undefined ? { plugins: partial.plugins } : {}),
-    ...(partial?.targets !== undefined ? { targets: partial.targets } : {}),
-    ...(partial?.signal !== undefined ? { signal: partial.signal } : {}),
+    migration: defaultMigration,
+    ...overrides,
   };
-
-  // Validate serializable subset via Zod
-  const serializablePart: Record<string, unknown> = {
-    migration: merged.migration,
-    mode: merged.mode,
-    stateMode: merged.stateMode,
-    target: merged.target,
-    profile: merged.profile,
-    designWidth: merged.designWidth,
-    rpxMode: merged.rpxMode,
-    pxScale: merged.pxScale,
-    eventMode: merged.eventMode,
-    emitIR: merged.emitIR,
-    emitSourceMaps: merged.emitSourceMaps,
-    tier1: Boolean(merged.tier1),
-    ignore: merged.ignore,
-  };
-  if (merged.fixedWidth !== undefined) serializablePart['fixedWidth'] = merged.fixedWidth;
-  if (merged.styles !== undefined) serializablePart['styles'] = merged.styles;
-  if (merged.resolveAlias !== undefined) serializablePart['resolveAlias'] = merged.resolveAlias;
-
-  ConfigFileSchema.parse(serializablePart);
+  const {
+    cache: _cache,
+    fs: _fs,
+    plugins: _plugins,
+    targets: _targets,
+    signal: _signal,
+    ...config
+  } = merged;
+  ConfigFileSchema.parse(config);
   return merged;
 }

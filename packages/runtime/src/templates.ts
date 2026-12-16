@@ -3,8 +3,11 @@ export type RuntimeTemplateId =
   | 'state'
   | 'useInstance'
   | 'wxml'
-  | 'components/tier0'
-  | 'components/tier1'
+  | 'components/controls'
+  | 'components/drag'
+  | 'components/slider'
+  | 'components/picker'
+  | 'adapters/animation'
   | 'adapters/request'
   | 'adapters/transfer'
   | 'adapters/storage'
@@ -17,6 +20,7 @@ export type RuntimeTemplateId =
   | 'adapters/navigation'
   | 'adapters/system'
   | 'adapters/unsupported'
+  | 'adapters/lifecycle'
   | 'adapters/app';
 
 export interface RuntimeTemplate {
@@ -168,7 +172,7 @@ interface PendingCallback {
 
 function matchesObserverTarget(target: string, changedKey: string): boolean {
   if (target === '**') return true;
-  if (target === changedKey) return true;
+  if (target === changedKey || target.startsWith(changedKey + '.') || target.startsWith(changedKey + '[')) return true;
   if (target.endsWith('.**')) {
     const prefix = target.slice(0, -3);
     return changedKey === prefix || changedKey.startsWith(prefix + '.') || changedKey.startsWith(prefix + '[');
@@ -202,7 +206,7 @@ export function createInstanceStore<S extends Record<string, unknown>>(
 
   function runObservers(changedKeys: string[], prevData: S): void {
     for (const key of changedKeys) {
-      const propObs = propertyObservers[key];
+      const propObs = Object.hasOwn(propertyObservers, key) ? propertyObservers[key] : undefined;
       if (propObs) {
         const prevVal = prevData[key];
         const nextVal = logicalData[key];
@@ -216,7 +220,7 @@ export function createInstanceStore<S extends Record<string, unknown>>(
         changedKeys.some((ck) => matchesObserverTarget(t, ck)),
       );
       if (triggered) {
-        const args = obs.targets.map((t) => (t === '**' ? logicalData : getByPath(logicalData, t)));
+        const args = obs.targets.map((t) => (t === '**' ? logicalData : getByPath(logicalData, t.endsWith('.**') ? t.slice(0, -3) : t)));
         obs.handler(...args);
       }
     }
@@ -237,7 +241,7 @@ export function createInstanceStore<S extends Record<string, unknown>>(
   function applyPatchInternal(patchObj: DataPatch, callback?: () => void): void {
     const prevData = logicalData;
     const changedKeys = Object.keys(patchObj);
-    let nextData: S = { ...logicalData };
+    let nextData = logicalData;
     for (const key of changedKeys) {
       nextData = setByPathImmutable(nextData, key, patchObj[key]);
     }
@@ -283,6 +287,7 @@ export function createInstanceStore<S extends Record<string, unknown>>(
         applyPatchInternal(patchObj, callback);
         flushQueuedPatches();
       } finally {
+        queuedPatches.length = 0;
         transactionDepth--;
       }
 
@@ -307,6 +312,7 @@ export function createInstanceStore<S extends Record<string, unknown>>(
           runObservers(changedKeys, prevData);
           flushQueuedPatches();
         } finally {
+          queuedPatches.length = 0;
           transactionDepth--;
         }
         notifyListeners();
@@ -329,7 +335,7 @@ export function createInstanceStore<S extends Record<string, unknown>>(
 }
 `;
 
-const USE_INSTANCE_TS = `import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+const USE_INSTANCE_TS = `import { useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import {
   createInstanceStore,
   type InstanceStore,
@@ -363,23 +369,23 @@ export function useInstance<S extends Record<string, unknown>>(
     store.markCommitted(snapshot.revision);
   }, [store, snapshot.revision]);
 
-  useEffect(() => {
-    return () => {
-      // Cleanup on final unmount; in StrictMode re-mount, storeRef persists unless disposed
-      // Pending callbacks are cleared only on explicit dispose if needed
-    };
-  }, [store]);
-
   return { store, data: snapshot.data, revision: snapshot.revision };
 }
 `;
 
-const WXML_TS = `export interface WxmlEvent<
+const WXML_TS = `type NativePoint = {pageX:number;pageY:number;identifier:string|number};
+function point({pageX,pageY,identifier}:NativePoint){
+ return {pageX,pageY,clientX:pageX,clientY:pageY,identifier:Number(identifier)};
+}
+export interface WxmlEvent<
   TDetail = Record<string, unknown>,
   TDataset = Record<string, unknown>,
 > {
   type: string;
   detail: TDetail;
+  touches:ReturnType<typeof point>[];
+  changedTouches:ReturnType<typeof point>[];
+  timeStamp:number;
   currentTarget: {
     id?: string;
     dataset: TDataset;
@@ -389,10 +395,13 @@ const WXML_TS = `export interface WxmlEvent<
 export function createWxmlEvent<
   TDetail = Record<string, unknown>,
   TDataset = Record<string, unknown>,
->(type: string, detail: TDetail, dataset: TDataset, id?: string): WxmlEvent<TDetail, TDataset> {
+>(type: string, detail: TDetail, dataset: TDataset, id?: string,native?:{touches:readonly NativePoint[];changedTouches:readonly NativePoint[];timestamp:number}): WxmlEvent<TDetail, TDataset> {
   return {
     type,
     detail,
+    touches:native?.touches.map(point)??[],
+    changedTouches:native?.changedTouches.map(point)??[],
+    timeStamp:native?.timestamp??Date.now(),
     currentTarget: {
       ...(id !== undefined ? { id } : {}),
       dataset,
@@ -441,7 +450,7 @@ export function toWxmlEntries(value: unknown): Array<[unknown, string | number]>
 }
 `;
 
-const ADAPTER_TRANSFER_TS = `export interface WxTransferProgress {
+const TRANSFER_API = `export interface WxTransferProgress {
   progress: number;
   totalBytesSent?: number;
   totalBytesExpectedToSend?: number;
@@ -517,125 +526,128 @@ function createTransferTask(controller: AbortController) {
   };
 }
 
-function collectHeaders(headers: Headers): Record<string, string> {
-  const out: Record<string, string> = {};
-  headers.forEach((value, key) => {
-    out[key] = value;
-  });
-  return out;
+type Transfer=ReturnType<typeof createTransferTask>;
+interface Result {statusCode:number;data?:string;tempFilePath?:string;filePath?:string}
+function start<T extends Result>(name:string,options:{timeout?:number;success?:(res:T)=>void;fail?:(err:{errMsg:string})=>void;complete?:(res:unknown)=>void},run:(bridge:Transfer,signal:AbortSignal)=>Promise<T>):WxTransferTask {
+ const controller=new AbortController();
+ const bridge=createTransferTask(controller);
+ const timer=setTimeout(()=>bridge.task.abort(),options.timeout??60000);
+ let settled=false;
+ function finish(value:T|{errMsg:string}){
+  if(settled)return;
+  settled=true;clearTimeout(timer);
+  try{if('errMsg' in value)options.fail?.(value);else options.success?.(value);}
+  finally{options.complete?.(value);}
+ }
+ controller.signal.addEventListener('abort',()=>finish({errMsg:name+':fail abort'}),{once:true});
+ void run(bridge,controller.signal).then(finish,err=>finish({errMsg:name+':fail '+String(err)}));
+ return bridge.task;
+}
+let sequence=0;
+function temporary(){return cacheRoot+'/weapp-'+Date.now()+'-'+(++sequence);}
+function privatePath(input:string){
+ const decoded=decodeURIComponent(input);
+ if(decoded.includes('\\\\')||decoded.includes('%')||decoded.split('/').some(p=>p==='..'||p==='.')||![cacheRoot,USER_DATA_PATH].some(root=>root&&input.startsWith(root+'/')&&input.length>root.length+1))throw new Error('Expected an app-private file path');
+ return input;
+}
+function progress(done:number,total:number){
+ return total>0?Math.max(0,Math.min(100,Math.floor(done/total*100))):0;
+}
+interface Callback<T>{success?:(result:T)=>void;fail?:(error:{errMsg:string})=>void;complete?:(result:unknown)=>void}
+function operation<T>(o:Callback<T>,execute:()=>Promise<T>){
+ void Promise.resolve().then(execute).then(value=>{try{o.success?.(value);}finally{o.complete?.(value);}},err=>{
+  const failure={errMsg:String(err)};try{o.fail?.(failure);}finally{o.complete?.(failure);}
+ });
+}
+type FileArg<T=void>=Callback<T>&{filePath:string;encoding?:'utf8'|'base64'};
+type PathArg<T=void>=Callback<T>&{dirPath:string;recursive?:boolean};
+export function wxGetFileSystemManager(){
+ return {
+ readFile(o:FileArg<{data:string}>){operation(o,async()=>({data:await read(privatePath(o.filePath),o.encoding??'utf8')}));},
+ writeFile(o:FileArg&{data:string}){operation(o,()=>write(privatePath(o.filePath),o.data,o.encoding??'utf8'));},
+ saveFile(o:Callback<{savedFilePath:string}>&{tempFilePath:string;filePath?:string}){operation(o,async()=>{const savedFilePath=privatePath(o.filePath??USER_DATA_PATH+'/saved-'+Date.now()+'-'+(++sequence));await move(privatePath(o.tempFilePath),savedFilePath);return {savedFilePath};});},
+ rename(o:Callback<void>&{oldPath:string;newPath:string}){operation(o,()=>move(privatePath(o.oldPath),privatePath(o.newPath)));},
+ copyFile(o:Callback<void>&{srcPath:string;destPath:string}){operation(o,()=>copy(privatePath(o.srcPath),privatePath(o.destPath)));},
+ mkdir(o:PathArg){operation(o,()=>mkdir(privatePath(o.dirPath),!!o.recursive));},
+ rmdir(o:PathArg){operation(o,async()=>{const dir=privatePath(o.dirPath);if(!o.recursive&&(await list(dir)).length)throw new Error('Directory not empty');await remove(dir);});},
+ readdir(o:PathArg<{files:string[]}>){operation(o,async()=>({files:await list(o.dirPath===USER_DATA_PATH?USER_DATA_PATH:privatePath(o.dirPath))}));},
+ stat(o:Callback<{stats:{size:number;isDirectory():boolean;isFile():boolean}}>&{path:string}){operation(o,async()=>({stats:await stat(privatePath(o.path))}));},
+ unlink(o:FileArg){operation(o,async()=>{const path=privatePath(o.filePath);if((await stat(path)).isDirectory())throw new Error('Expected file');await remove(path);});},
+ };
 }
 
-export function wxUploadFile(options: WxUploadFileOptions): WxTransferTask {
-  const controller = new AbortController();
-  const bridge = createTransferTask(controller);
-  const timer = setTimeout(() => {
-    bridge.task.abort();
-  }, options.timeout ?? 60000);
-
-  const formData = new FormData();
-  if (options.formData) {
-    for (const [k, v] of Object.entries(options.formData)) {
-      formData.append(k, String(v));
-    }
-  }
-  const filePart = {
-    uri: options.filePath,
-    name: options.fileName ?? 'file',
-    type: options.mimeType ?? 'application/octet-stream',
-  };
-  formData.append(options.name, filePart as unknown as Blob);
-
-  void (async () => {
-    let outcome: unknown;
-    let successPayload: { data: string; statusCode: number } | null = null;
-    let failPayload: { errMsg: string } | null = null;
-
-    try {
-      const response = await fetch(options.url, {
-        method: 'POST',
-        ...(options.header ? { headers: options.header } : {}),
-        body: formData,
-        signal: controller.signal,
-      });
-      bridge.emitHeaders(collectHeaders(response.headers));
-      const text = await response.text();
-      bridge.emitProgress({
-        progress: 100,
-        totalBytesSent: text.length,
-        totalBytesExpectedToSend: text.length,
-      });
-      successPayload = { data: text, statusCode: response.status };
-      outcome = successPayload;
-    } catch (err) {
-      const msg = bridge.isAborted
-        ? 'uploadFile:fail abort'
-        : \`uploadFile:fail \${err instanceof Error ? err.message : String(err)}\`;
-      failPayload = { errMsg: msg };
-      outcome = failPayload;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (successPayload) options.success?.(successPayload);
-    else if (failPayload) options.fail?.(failPayload);
-    options.complete?.(outcome);
-  })();
-
-  return bridge.task;
-}
-
-export function wxDownloadFile(options: WxDownloadFileOptions): WxTransferTask {
-  const controller = new AbortController();
-  const bridge = createTransferTask(controller);
-  const timer = setTimeout(() => {
-    bridge.task.abort();
-  }, options.timeout ?? 60000);
-
-  void (async () => {
-    let outcome: unknown;
-    let successPayload: { tempFilePath: string; filePath?: string; statusCode: number } | null = null;
-    let failPayload: { errMsg: string } | null = null;
-
-    try {
-      const response = await fetch(options.url, {
-        method: 'GET',
-        ...(options.header ? { headers: options.header } : {}),
-        signal: controller.signal,
-      });
-      bridge.emitHeaders(collectHeaders(response.headers));
-      const buffer = await response.arrayBuffer();
-      bridge.emitProgress({
-        progress: 100,
-        totalBytesWritten: buffer.byteLength,
-        totalBytesExpectedToWrite: buffer.byteLength,
-      });
-      const resolvedPath = options.filePath ?? response.url ?? options.url;
-      successPayload = {
-        tempFilePath: resolvedPath,
-        ...(options.filePath ? { filePath: options.filePath } : {}),
-        statusCode: response.status,
-      };
-      outcome = successPayload;
-    } catch (err) {
-      const msg = bridge.isAborted
-        ? 'downloadFile:fail abort'
-        : \`downloadFile:fail \${err instanceof Error ? err.message : String(err)}\`;
-      failPayload = { errMsg: msg };
-      outcome = failPayload;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (successPayload) options.success?.(successPayload);
-    else if (failPayload) options.fail?.(failPayload);
-    options.complete?.(outcome);
-  })();
-
-  return bridge.task;
-}
 `;
+const ADAPTER_TRANSFER_TS =
+  `import * as FS from 'expo-file-system/legacy';
+export const USER_DATA_PATH=(FS.documentDirectory??'').replace(/\\/$/,'');
+const cacheRoot=(FS.cacheDirectory??'').replace(/\\/$/,'');
+const read=(path:string,encoding:'utf8'|'base64')=>FS.readAsStringAsync(path,{encoding});
+const write=(path:string,value:string,encoding:'utf8'|'base64')=>FS.writeAsStringAsync(path,value,{encoding});
+const move=(from:string,to:string)=>FS.moveAsync({from,to});
+const copy=(from:string,to:string)=>FS.copyAsync({from,to});
+const mkdir=(path:string,recursive:boolean)=>FS.makeDirectoryAsync(path,{intermediates:recursive});
+const list=FS.readDirectoryAsync;
+const remove=FS.deleteAsync;
+async function stat(path:string){
+ const info=await FS.getInfoAsync(path);
+ if(!info.exists)throw new Error('File missing');
+ return {size:info.size,isDirectory:()=>info.isDirectory,isFile:()=>!info.isDirectory};
+}
+export function wxDownloadFile(o:WxDownloadFileOptions){
+ return start('downloadFile',o,async(b,signal)=>{
+  const path=privatePath(o.filePath??temporary());
+  const job=FS.createDownloadResumable(o.url,path,{headers:o.header},p=>b.emitProgress({...p,progress:progress(p.totalBytesWritten,p.totalBytesExpectedToWrite)}));
+  signal.addEventListener('abort',()=>{void job.cancelAsync().catch(()=>{});},{once:true});
+  const result=await job.downloadAsync();
+  if(!result)throw new Error('Download cancelled');
+  b.emitHeaders(result.headers);
+  return {statusCode:result.status,tempFilePath:result.uri,...(o.filePath?{filePath:result.uri}:{})};
+ });
+}
+export function wxUploadFile(o:WxUploadFileOptions){
+ return start('uploadFile',o,async(b,signal)=>{
+  const job=FS.createUploadTask(o.url,o.filePath,{uploadType:FS.FileSystemUploadType.MULTIPART,fieldName:o.name,parameters:o.formData,headers:o.header,mimeType:o.mimeType},p=>b.emitProgress({...p,progress:progress(p.totalBytesSent,p.totalBytesExpectedToSend)}));
+  signal.addEventListener('abort',()=>{void job.cancelAsync().catch(()=>{});},{once:true});
+  const result=await job.uploadAsync();
+  if(!result)throw new Error('Upload cancelled');
+  b.emitHeaders(result.headers);
+  return {statusCode:result.status,data:result.body};
+ });
+}
+` + TRANSFER_API;
 
-const COMPONENTS_TIER0_TSX = `import {
+const BARE_TRANSFER_TS =
+  `import * as FS from 'react-native-fs';
+export const USER_DATA_PATH=FS.DocumentDirectoryPath;
+const cacheRoot=FS.CachesDirectoryPath;
+const read=FS.readFile,write=FS.writeFile,move=FS.moveFile,copy=FS.copyFile,list=FS.readdir,remove=FS.unlink;
+const mkdir=(path:string,_recursive:boolean)=>FS.mkdir(path);
+async function stat(path:string){
+ const info=await FS.stat(path);
+ return {size:Number(info.size),isDirectory:()=>info.isDirectory(),isFile:()=>info.isFile()};
+}
+export function wxDownloadFile(o:WxDownloadFileOptions){
+ return start('downloadFile',o,async(b,signal)=>{
+  const path=privatePath(o.filePath??temporary());
+  const job=FS.downloadFile({fromUrl:o.url,toFile:path,headers:o.header,begin:r=>b.emitHeaders(r.headers),
+    progress:p=>b.emitProgress({totalBytesWritten:p.bytesWritten,totalBytesExpectedToWrite:p.contentLength,progress:progress(p.bytesWritten,p.contentLength)})});
+  signal.addEventListener('abort',()=>FS.stopDownload(job.jobId),{once:true});
+  const result=await job.promise;
+  return {statusCode:result.statusCode,tempFilePath:path,...(o.filePath?{filePath:path}:{})};
+ });
+}
+export function wxUploadFile(o:WxUploadFileOptions){
+ return start('uploadFile',o,async(b,signal)=>{
+  const job=FS.uploadFiles({toUrl:o.url,fields:o.formData,headers:o.header,files:[{name:o.name,filename:o.fileName??o.filePath.split('/').pop()??'file',filepath:o.filePath,filetype:o.mimeType??'application/octet-stream'}],
+   progress:p=>b.emitProgress({totalBytesSent:p.totalBytesSent,totalBytesExpectedToSend:p.totalBytesExpectedToSend,progress:progress(p.totalBytesSent,p.totalBytesExpectedToSend)})});
+  signal.addEventListener('abort',()=>FS.stopUpload(job.jobId),{once:true});
+  const result=await job.promise;
+  return {statusCode:result.statusCode,data:result.body};
+ });
+}
+` + TRANSFER_API;
+
+const COMPONENTS_CONTROLS_TSX = `import {
   createContext,
   useCallback,
   useContext,
@@ -690,10 +702,10 @@ export function WxProgress({
   const infoSize = Number(fontSize) || 16;
 
   return (
-    <View nativeID={nativeID} style={[tier0Styles.progressRow, style]}>
+    <View nativeID={nativeID} style={[controlsStyles.progressRow, style]}>
       <View
         style={[
-          tier0Styles.progressTrack,
+          controlsStyles.progressTrack,
           { height, borderRadius: radius, backgroundColor },
         ]}
       >
@@ -707,7 +719,7 @@ export function WxProgress({
         />
       </View>
       {showInfo ? (
-        <Text style={[tier0Styles.progressInfo, { fontSize: infoSize }]}>
+        <Text style={[controlsStyles.progressInfo, { fontSize: infoSize }]}>
           {\`\${Math.round(clamped)}%\`}
         </Text>
       ) : null}
@@ -799,15 +811,15 @@ export function WxCheckbox({
       nativeID={nativeID}
       disabled={disabled}
       onPress={handlePress}
-      style={[tier0Styles.choiceRow, disabled ? tier0Styles.disabled : undefined, style]}
+      style={[controlsStyles.choiceRow, disabled ? controlsStyles.disabled : undefined, style]}
     >
       <View
         style={[
-          tier0Styles.checkboxBox,
+          controlsStyles.checkboxBox,
           isChecked ? { backgroundColor: color, borderColor: color } : undefined,
         ]}
       >
-        {isChecked ? <Text style={tier0Styles.checkmark}>✓</Text> : null}
+        {isChecked ? <Text style={controlsStyles.checkmark}>✓</Text> : null}
       </View>
       {typeof children === 'string' || typeof children === 'number' ? (
         <Text>{String(children)}</Text>
@@ -896,15 +908,15 @@ export function WxRadio({
       nativeID={nativeID}
       disabled={disabled}
       onPress={handlePress}
-      style={[tier0Styles.choiceRow, disabled ? tier0Styles.disabled : undefined, style]}
+      style={[controlsStyles.choiceRow, disabled ? controlsStyles.disabled : undefined, style]}
     >
       <View
         style={[
-          tier0Styles.radioOuter,
+          controlsStyles.radioOuter,
           active ? { borderColor: color } : undefined,
         ]}
       >
-        {active ? <View style={[tier0Styles.radioInner, { backgroundColor: color }]} /> : null}
+        {active ? <View style={[controlsStyles.radioInner, { backgroundColor: color }]} /> : null}
       </View>
       {typeof children === 'string' || typeof children === 'number' ? (
         <Text>{String(children)}</Text>
@@ -959,15 +971,15 @@ function renderRichNode(
 
   let nextTextStyle: StyleProp<TextStyle> = inheritedTextStyle;
   if (tag === 'strong' || tag === 'b') {
-    nextTextStyle = [inheritedTextStyle, tier0Styles.richBold];
+    nextTextStyle = [inheritedTextStyle, controlsStyles.richBold];
   } else if (tag === 'em' || tag === 'i') {
-    nextTextStyle = [inheritedTextStyle, tier0Styles.richItalic];
+    nextTextStyle = [inheritedTextStyle, controlsStyles.richItalic];
   } else if (tag === 'h1') {
-    nextTextStyle = [inheritedTextStyle, tier0Styles.richH1];
+    nextTextStyle = [inheritedTextStyle, controlsStyles.richH1];
   } else if (tag === 'h2') {
-    nextTextStyle = [inheritedTextStyle, tier0Styles.richH2];
+    nextTextStyle = [inheritedTextStyle, controlsStyles.richH2];
   } else if (tag === 'a') {
-    nextTextStyle = [inheritedTextStyle, tier0Styles.richLink];
+    nextTextStyle = [inheritedTextStyle, controlsStyles.richLink];
   }
 
   const children = (node.children ?? []).map((child, idx) =>
@@ -983,7 +995,7 @@ function renderRichNode(
   }
 
   return (
-    <View key={key} style={tag === 'p' ? tier0Styles.richParagraph : undefined}>
+    <View key={key} style={tag === 'p' ? controlsStyles.richParagraph : undefined}>
       {children}
     </View>
   );
@@ -1009,7 +1021,7 @@ export function WxRichText({ nativeID, nodes = [], style }: WxRichTextProps) {
   );
 }
 
-const tier0Styles = StyleSheet.create({
+const controlsStyles = StyleSheet.create({
   progressRow: { flexDirection: 'row', alignItems: 'center' },
   progressTrack: { flex: 1, overflow: 'hidden' },
   progressInfo: { marginLeft: 8, color: '#333333' },
@@ -1106,8 +1118,8 @@ export function wxRequest<T = unknown>(options: WxRequestOptions<T>): WxRequestT
         ...(body !== undefined ? { body } : {}),
         signal: controller.signal,
       });
-      clearTimeout(timer);
       const text = await response.text();
+      clearTimeout(timer);
       let parsed: unknown = text;
       if ((options.dataType ?? 'json') === 'json') {
         try {
@@ -1153,28 +1165,16 @@ export function wxRequest<T = unknown>(options: WxRequestOptions<T>): WxRequestT
 }
 `;
 
-const ADAPTER_STORAGE_TS = `export interface AsyncStorageLike {
+const ADAPTER_STORAGE_TS = `import AsyncStorage from '@react-native-async-storage/async-storage';
+
+export interface AsyncStorageLike {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
   removeItem(key: string): Promise<void>;
   clear?(): Promise<void>;
 }
 
-const memoryFallback = new Map<string, string>();
-let storageProvider: AsyncStorageLike = {
-  async getItem(key) {
-    return memoryFallback.get(key) ?? null;
-  },
-  async setItem(key, value) {
-    memoryFallback.set(key, value);
-  },
-  async removeItem(key) {
-    memoryFallback.delete(key);
-  },
-  async clear() {
-    memoryFallback.clear();
-  },
-};
+let storageProvider: AsyncStorageLike = AsyncStorage;
 
 export function configureStorageProvider(provider: AsyncStorageLike): void {
   storageProvider = provider;
@@ -1267,7 +1267,7 @@ export function wxGetStorageSync<T = unknown>(key: string): T | string {
 }
 
 export function wxSetStorageSync(key: string, data: unknown): void {
-  const serialized = typeof data === 'string' ? data : JSON.stringify(data);
+  const serialized = JSON.stringify(data);
   mmkv.set(key, serialized);
 }
 
@@ -1352,7 +1352,26 @@ export function wxGetLocation(options?: {
 }
 `;
 
-const ADAPTER_MEDIA_TS = `import * as ImagePicker from 'expo-image-picker';
+function mediaAdapter(expo: boolean) {
+  const provider = expo
+    ? "import * as ImagePicker from 'expo-image-picker';"
+    : `import {launchImageLibrary} from 'react-native-image-picker';
+const ImagePicker={
+ async launchImageLibraryAsync(o:{mediaTypes:string[];allowsMultipleSelection:boolean;selectionLimit:number}){
+  const r=await launchImageLibrary({mediaType:o.mediaTypes.includes('videos')?'mixed':'photo',selectionLimit:o.selectionLimit});
+  if(r.errorCode)throw new Error(r.errorMessage??r.errorCode);
+  return {canceled:r.didCancel,assets:(r.assets??[]).flatMap(a=>a.uri?[{uri:a.uri,fileSize:a.fileSize,type:a.type?.startsWith('video/')?'video':'image'}]:[])};
+ }
+};`;
+  const permission = (name: string) =>
+    expo
+      ? `const perm=await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if(!perm.granted){
+        options?.fail?.({errMsg:'${name}:fail auth deny'});
+        return;
+      }`
+      : '';
+  return `${provider}
 
 export function wxChooseImage(options?: {
   count?: number;
@@ -1362,11 +1381,7 @@ export function wxChooseImage(options?: {
 }): void {
   void (async () => {
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        options?.fail?.({ errMsg: 'chooseImage:fail auth deny' });
-        return;
-      }
+      ${permission('chooseImage')}
       const res = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
         allowsMultipleSelection: (options?.count ?? 1) > 1,
@@ -1396,11 +1411,7 @@ export function wxChooseMedia(options?: {
 }): void {
   void (async () => {
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        options?.fail?.({ errMsg: 'chooseMedia:fail auth deny' });
-        return;
-      }
+      ${permission('chooseMedia')}
       const wantsVideo = options?.mediaType?.includes('video') || options?.mediaType?.includes('mix');
       const res = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: wantsVideo ? ['images', 'videos'] : ['images'],
@@ -1425,7 +1436,7 @@ export function wxChooseMedia(options?: {
   })();
 }
 `;
-
+}
 const ADAPTER_NETWORK_TS = `import NetInfo from '@react-native-community/netinfo';
 
 export function wxGetNetworkType(options?: {
@@ -1457,10 +1468,8 @@ export function wxOnNetworkStatusChange(
 }
 `;
 
-const COMPONENTS_TIER1_TSX = `import type { ReactNode } from 'react';
-import { View, type StyleProp, type ViewStyle } from 'react-native';
+const SLIDER_TSX = `import type { StyleProp, ViewStyle } from 'react-native';
 import Slider from '@react-native-community/slider';
-import { Picker } from '@react-native-picker/picker';
 
 export interface WxSliderProps {
   nativeID?: string;
@@ -1505,6 +1514,11 @@ export function WxSlider({
     />
   );
 }
+`;
+
+const PICKER_TSX = `import type { ReactNode } from 'react';
+import { View, type StyleProp, type ViewStyle } from 'react-native';
+import { Picker } from '@react-native-picker/picker';
 
 export interface WxPickerProps {
   nativeID?: string;
@@ -1693,7 +1707,9 @@ export function wxShowModal(options: {
 }
 `;
 
-const ADAPTER_NAVIGATION_TS = `export interface NavigatorBridge {
+const ADAPTER_NAVIGATION_TS = `export function currentPages(){return bridge?.pages?.()??[];}
+export interface NavigatorBridge {
+  pages?():ReadonlyArray<{readonly route:string;readonly options:unknown}>;
   navigate(routeId: string, params: Record<string, string>): void;
   replace(routeId: string, params: Record<string, string>): void;
   goBack(delta: number): void;
@@ -1940,6 +1956,41 @@ export function useAppInstance<G extends Record<string, unknown> = Record<string
 }
 `;
 
+const LIFECYCLE_TS = `import {useEffect,useRef} from 'react';
+import {AppState,Dimensions} from 'react-native';
+import {useNavigation} from '@react-navigation/native';
+interface Events{
+ onLoad?():void;
+ onShow?():void;
+ onHide?():void;
+ onReady?():void;
+ onUnload?():void;
+ onResize?(event:{size:{windowWidth:number;windowHeight:number}}):void;
+}
+export function usePageLifecycle(events:Events){
+ const navigation=useNavigation();
+ const latest=useRef(events);
+ latest.current=events;
+ useEffect(()=>{
+  let visible=false;
+  let active=AppState.currentState!=='background'&&AppState.currentState!=='inactive';
+  function update(focused:boolean){
+    const next=active&&focused;
+    if(next===visible)return;
+    visible=next;
+    if(next)latest.current.onShow?.();else latest.current.onHide?.();
+  }
+  const focus=navigation.addListener('focus',()=>update(true));
+  const blur=navigation.addListener('blur',()=>update(false));
+  const app=AppState.addEventListener('change',state=>{active=state==='active';update(navigation.isFocused());});
+  const size=Dimensions.addEventListener('change',({window}:{window:{width:number;height:number}})=>latest.current.onResize?.({size:{windowWidth:window.width,windowHeight:window.height}}));
+  latest.current.onLoad?.();
+  update(navigation.isFocused());
+  const frame=requestAnimationFrame(()=>latest.current.onReady?.());
+  return ()=>{cancelAnimationFrame(frame);focus();blur();app.remove();size.remove();update(false);latest.current.onUnload?.();};
+ },[navigation]);
+}
+`;
 export const RUNTIME_TEMPLATES: Record<RuntimeTemplateId, RuntimeTemplate> = {
   path: {
     id: 'path',
@@ -1965,20 +2016,102 @@ export const RUNTIME_TEMPLATES: Record<RuntimeTemplateId, RuntimeTemplate> = {
     content: WXML_TS,
     dependencies: {},
   },
-  'components/tier0': {
-    id: 'components/tier0',
-    targetPath: 'src/generated/runtime/components/tier0.tsx',
-    content: COMPONENTS_TIER0_TSX,
+  'components/controls': {
+    id: 'components/controls',
+    targetPath: 'src/generated/runtime/components/controls.tsx',
+    content: COMPONENTS_CONTROLS_TSX,
     dependencies: { react: '^19.0.0' },
   },
-  'components/tier1': {
-    id: 'components/tier1',
-    targetPath: 'src/generated/runtime/components/tier1.tsx',
-    content: COMPONENTS_TIER1_TSX,
+  'components/drag': {
+    id: 'components/drag',
+    targetPath: 'src/generated/runtime/components/drag.tsx',
     dependencies: {
-      '@react-native-community/slider': '^4.5.0',
-      '@react-native-picker/picker': '^2.11.0',
+      'react-native-gesture-handler': '~3.3.0',
+      'react-native-reanimated': '4.7.1',
+      'react-native-worklets': '0.13.0',
     },
+    content: `import type { ViewProps } from 'react-native';
+import {useMemo} from 'react';
+import Animated,{useSharedValue,useAnimatedStyle} from 'react-native-reanimated';
+import {Gesture,GestureDetector} from 'react-native-gesture-handler';
+
+export function DragView({positionX,positionY,style,...props}:ViewProps & {positionX:number;positionY:number}){
+  const live=useSharedValue<{x:number;y:number}|null>(null);
+  // Observe touches without claiming the responder. JS still owns the source state.
+  const gesture=useMemo(()=>Gesture.Manual().onTouchesMove(e=>{
+    'worklet';
+    const first=e.allTouches[0];
+    if(first)live.value={x:first.absoluteX,y:first.absoluteY};
+  }).onTouchesUp((_e,state)=>{ 'worklet'; live.value=null;state.fail(); })
+    .onTouchesCancelled((_e,state)=>{ 'worklet'; live.value=null;state.fail(); }),[live]);
+  const offset=useAnimatedStyle(()=>({transform:[
+    {translateX:live.value?.x??positionX},{translateY:live.value?.y??positionY}
+  ]}));
+  return <GestureDetector gesture={gesture}><Animated.View {...props} style={[style,offset]}/></GestureDetector>;
+}
+`,
+  },
+  'components/slider': {
+    id: 'components/slider',
+    targetPath: 'src/generated/runtime/components/slider.tsx',
+    content: SLIDER_TSX,
+    dependencies: { '@react-native-community/slider': '^4.5.0' },
+  },
+  'components/picker': {
+    id: 'components/picker',
+    targetPath: 'src/generated/runtime/components/picker.tsx',
+    content: PICKER_TSX,
+    dependencies: { '@react-native-picker/picker': '^2.11.0' },
+  },
+  'adapters/animation': {
+    id: 'adapters/animation',
+    targetPath: 'src/generated/runtime/adapters/animation.ts',
+    dependencies: { 'react-native-reanimated': '4.7.1', 'react-native-worklets': '0.13.0' },
+    content: `import type { CSSAnimationProperties } from 'react-native-reanimated';
+import type {ViewStyle} from 'react-native';
+
+type Options={duration?:number;delay?:number;timingFunction?:'linear'|'ease'|'ease-in'|'ease-out'|'ease-in-out'};
+type Animation=CSSAnimationProperties<ViewStyle>;
+
+export function animationStyle(value:unknown){
+  return value&&typeof value==='object'&&'animationName' in value ? value as Animation : undefined;
+}
+
+export function wxCreateAnimation(options:Options={}){
+ let current:ViewStyle={};
+ let transforms:Exclude<ViewStyle['transform'],string|undefined>=[];
+ const frames:{style:ViewStyle;duration:number}[]=[];
+ const chain={
+   opacity(value:number){current={...current,opacity:value};return chain;},
+   width(value:number){current={...current,width:value};return chain;},
+   height(value:number){current={...current,height:value};return chain;},
+   backgroundColor(value:string){current={...current,backgroundColor:value};return chain;},
+   translateX(value:number){transforms=[...transforms,{translateX:value}];return chain;},
+   translateY(value:number){transforms=[...transforms,{translateY:value}];return chain;},
+   translate(x:number,y:number){return chain.translateX(x).translateY(y);},
+   rotate(degrees:number){transforms=[...transforms,{rotate:degrees+'deg'}];return chain;},
+   scale(value:number){transforms=[...transforms,{scale:value}];return chain;},
+   step(step?:Pick<Options,'duration'>){
+     if(transforms.length)current={...current,transform:transforms};
+     frames.push({style:{...current},duration:Math.max(0,step?.duration??options.duration??400)});
+     transforms=[];
+     return chain;
+   },
+   export():Animation{
+     const duration=frames.reduce((sum,f)=>sum+f.duration,0);
+     const keyframes:Record<string,ViewStyle>={};
+     let elapsed=0;
+     for(const frame of frames.splice(0)){
+       elapsed+=frame.duration;
+       keyframes[(duration?100*elapsed/duration:100)+'%']=frame.style;
+     }
+     return {animationName:keyframes,animationDuration:duration,animationDelay:options.delay??0,
+      animationTimingFunction:options.timingFunction??'linear',animationFillMode:'forwards'};
+   }
+ };
+ return chain;
+}
+`,
   },
   'adapters/request': {
     id: 'adapters/request',
@@ -1990,17 +2123,17 @@ export const RUNTIME_TEMPLATES: Record<RuntimeTemplateId, RuntimeTemplate> = {
     id: 'adapters/transfer',
     targetPath: 'src/generated/runtime/adapters/transfer.ts',
     content: ADAPTER_TRANSFER_TS,
-    dependencies: {},
+    dependencies: { 'expo-file-system': '~58.0.18' },
   },
   'adapters/storage': {
     id: 'adapters/storage',
     targetPath: 'src/generated/runtime/adapters/storage.ts',
     content: ADAPTER_STORAGE_TS,
-    dependencies: {},
+    dependencies: { '@react-native-async-storage/async-storage': '^2.1.0' },
   },
   'adapters/storage-sync': {
     id: 'adapters/storage-sync',
-    targetPath: 'src/generated/runtime/adapters/storageSync.ts',
+    targetPath: 'src/generated/runtime/adapters/storage-sync.ts',
     content: ADAPTER_STORAGE_SYNC_TS,
     dependencies: { 'react-native-mmkv': '^3.2.0' },
   },
@@ -2008,25 +2141,25 @@ export const RUNTIME_TEMPLATES: Record<RuntimeTemplateId, RuntimeTemplate> = {
     id: 'adapters/clipboard',
     targetPath: 'src/generated/runtime/adapters/clipboard.ts',
     content: ADAPTER_CLIPBOARD_TS,
-    dependencies: { 'expo-clipboard': '~7.0.0' },
+    dependencies: { 'expo-clipboard': '~58.0.4' },
   },
   'adapters/location': {
     id: 'adapters/location',
     targetPath: 'src/generated/runtime/adapters/location.ts',
     content: ADAPTER_LOCATION_TS,
-    dependencies: { 'expo-location': '~18.0.0' },
+    dependencies: { 'expo-location': '~58.0.24' },
   },
   'adapters/media': {
     id: 'adapters/media',
     targetPath: 'src/generated/runtime/adapters/media.ts',
-    content: ADAPTER_MEDIA_TS,
-    dependencies: { 'expo-image-picker': '~16.0.0' },
+    content: mediaAdapter(true),
+    dependencies: { 'expo-image-picker': '~58.0.10' },
   },
   'adapters/network': {
     id: 'adapters/network',
     targetPath: 'src/generated/runtime/adapters/network.ts',
     content: ADAPTER_NETWORK_TS,
-    dependencies: { '@react-native-community/netinfo': '^11.4.0' },
+    dependencies: { '@react-native-community/netinfo': '12.0.1' },
   },
   'adapters/ui': {
     id: 'adapters/ui',
@@ -2052,6 +2185,12 @@ export const RUNTIME_TEMPLATES: Record<RuntimeTemplateId, RuntimeTemplate> = {
     content: ADAPTER_UNSUPPORTED_TS,
     dependencies: {},
   },
+  'adapters/lifecycle': {
+    id: 'adapters/lifecycle',
+    targetPath: 'src/generated/runtime/adapters/lifecycle.ts',
+    content: LIFECYCLE_TS,
+    dependencies: {},
+  },
   'adapters/app': {
     id: 'adapters/app',
     targetPath: 'src/generated/runtime/adapters/app.ts',
@@ -2060,6 +2199,32 @@ export const RUNTIME_TEMPLATES: Record<RuntimeTemplateId, RuntimeTemplate> = {
   },
 };
 
-export function getRuntimeTemplate(id: RuntimeTemplateId): RuntimeTemplate {
-  return RUNTIME_TEMPLATES[id];
+const bareAdapters: Partial<Record<RuntimeTemplateId, string>> = {
+  'adapters/transfer': BARE_TRANSFER_TS,
+  'adapters/clipboard': ADAPTER_CLIPBOARD_TS.replace(
+    "import * as Clipboard from 'expo-clipboard';",
+    "import Clipboard from '@react-native-clipboard/clipboard';",
+  )
+    .replace('setStringAsync', 'setString')
+    .replace('getStringAsync', 'getString'),
+  'adapters/location': ADAPTER_LOCATION_TS.replace(
+    "import * as Location from 'expo-location';",
+    `import Geolocation from '@react-native-community/geolocation';
+const Location={
+ requestForegroundPermissionsAsync:()=>new Promise<{status:string}>(resolve=>Geolocation.requestAuthorization(()=>resolve({status:'granted'}),()=>resolve({status:'denied'}))),
+ getCurrentPositionAsync:(_:object)=>new Promise<{coords:{latitude:number;longitude:number;speed:number|null;accuracy:number;altitude:number|null}}>((resolve,reject)=>Geolocation.getCurrentPosition(resolve,reject)),
+};`,
+  ),
+  'adapters/media': mediaAdapter(false),
+};
+export function getRuntimeTemplate(id: RuntimeTemplateId, profile = 'expo'): RuntimeTemplate {
+  const base = RUNTIME_TEMPLATES[id];
+  const content = profile !== 'expo' && bareAdapters[id];
+  const dependencies: Partial<Record<RuntimeTemplateId, Record<string, string>>> = {
+    'adapters/transfer': { 'react-native-fs': '2.20.0' },
+    'adapters/location': { '@react-native-community/geolocation': '3.4.0' },
+    'adapters/clipboard': { '@react-native-clipboard/clipboard': '1.17.2' },
+    'adapters/media': { 'react-native-image-picker': '8.3.0' },
+  };
+  return content ? { ...base, content, dependencies: dependencies[id] ?? base.dependencies } : base;
 }

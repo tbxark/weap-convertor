@@ -1,5 +1,7 @@
 # Upstream Reference & M0 Spike Verification (ADR-001)
 
+The upstream repositories are optional reference submodules. Run `git submodule update --init refs/glass-easel refs/taro` to inspect their pinned revisions. The compiler and tests run without them.
+
 ## Pinned Taro Upstream Reference
 
 - Repository: `NervJS/taro` (local reference checkout at `refs/taro`)

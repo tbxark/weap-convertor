@@ -33,6 +33,27 @@ export interface RawToken {
   endOffset: number;
 }
 
+// Returns the exclusive end of a mustache, or -1 if it is unterminated.
+export function findInterpolationEnd(raw: string, open: number): number {
+  let quote: string | undefined;
+  let depth = 0;
+  for (let i = open + 2; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = undefined;
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      if (depth > 0) depth--;
+      else if (raw[i + 1] === '}') return i + 2;
+    }
+  }
+  return -1;
+}
+
 export function tokenizeInterpolation(
   raw: string,
   baseSpan: SourceSpan,
@@ -64,83 +85,37 @@ export function tokenizeInterpolation(
       });
     }
 
-    let i = openIdx + 2;
-    let braceDepth = 0;
-    let quote: string | null = null;
-    let escaped = false;
-    let closed = false;
-
-    while (i < raw.length) {
-      const ch = raw[i]!;
-      if (quote) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === '\\') {
-          escaped = true;
-        } else if (ch === quote) {
-          quote = null;
-        }
-        i++;
-        continue;
-      }
-
-      if (ch === "'" || ch === '"' || ch === '`') {
-        quote = ch;
-        i++;
-        continue;
-      }
-
-      if (ch === '{') {
-        braceDepth++;
-        i++;
-        continue;
-      }
-
-      if (ch === '}') {
-        if (braceDepth === 0 && raw[i + 1] === '}') {
-          const exprText = raw.slice(openIdx + 2, i);
-          tokens.push({
-            kind: 'expression',
-            value: exprText,
-            startOffset: baseSpan.start + openIdx,
-            endOffset: baseSpan.start + i + 2,
-          });
-          cursor = i + 2;
-          closed = true;
-          break;
-        }
-        if (braceDepth > 0) {
-          braceDepth--;
-        }
-        i++;
-        continue;
-      }
-
-      i++;
-    }
-
-    if (!closed) {
-      ctx.addDiagnostic({
-        code: DiagnosticCodes.UNSUPPORTED_TEMPLATE_SYNTAX,
-        severity: 'error',
-        message: 'Unclosed WXML mustache interpolation "{{"',
-        span: {
-          file: baseSpan.file,
-          start: baseSpan.start + openIdx,
-          end: baseSpan.end,
-        },
-        suggestion: 'Close the expression with "}}"',
-        feature: 'template.interpolation',
-        blocking: true,
-      });
+    const end = findInterpolationEnd(raw, openIdx);
+    if (end !== -1) {
       tokens.push({
-        kind: 'literal',
-        value: raw.slice(openIdx),
+        kind: 'expression',
+        value: raw.slice(openIdx + 2, end - 2),
         startOffset: baseSpan.start + openIdx,
-        endOffset: baseSpan.end,
+        endOffset: baseSpan.start + end,
       });
-      break;
+      cursor = end;
+      continue;
     }
+    ctx.addDiagnostic({
+      code: DiagnosticCodes.UNSUPPORTED_TEMPLATE_SYNTAX,
+      severity: 'error',
+      message: 'Unclosed WXML mustache interpolation "{{"',
+      span: {
+        file: baseSpan.file,
+        start: baseSpan.start + openIdx,
+        end: baseSpan.end,
+      },
+      suggestion: 'Close the expression with "}}"',
+      feature: 'template.interpolation',
+      blocking: true,
+    });
+    tokens.push({
+      kind: 'literal',
+      value: raw.slice(openIdx),
+      startOffset: baseSpan.start + openIdx,
+      endOffset: baseSpan.end,
+    });
+    break;
   }
 
   return tokens;
@@ -218,11 +193,16 @@ function validateAstNode(
   if (t.isObjectExpression(node)) {
     return node.properties.every((prop) => {
       if (t.isObjectProperty(prop)) {
-        if (!prop.computed && t.isIdentifier(prop.key) && FORBIDDEN_PROPERTIES.has(prop.key.name)) {
+        const key = t.isStringLiteral(prop.key)
+          ? prop.key.value
+          : !prop.computed && t.isIdentifier(prop.key)
+            ? prop.key.name
+            : undefined;
+        if (key && FORBIDDEN_PROPERTIES.has(key)) {
           ctx.addDiagnostic({
             code: DiagnosticCodes.UNSAFE_EXPRESSION,
             severity: 'error',
-            message: `Forbidden object key "${prop.key.name}" in WXML expression`,
+            message: `Forbidden object key "${key}" in WXML expression`,
             span,
             feature: 'template.expression',
             blocking: true,
@@ -401,15 +381,21 @@ export function parseTemplateDataExpression(
 }
 
 export function decodeWxmlEntities(text: string): string {
-  return text
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&nbsp;/g, '\u00a0')
-    .replace(/&#(\d+);/g, (_, num: string) => String.fromCodePoint(Number(num)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)));
+  const named: Record<string, string> = {
+    lt: '<',
+    gt: '>',
+    amp: '&',
+    quot: '"',
+    apos: "'",
+    nbsp: '\u00a0',
+  };
+  return text.replace(/&(lt|gt|amp|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);/g, (_, key: string) => {
+    if (!key.startsWith('#')) return named[key]!;
+    const code = key.startsWith('#x') ? parseInt(key.slice(2), 16) : Number(key.slice(1));
+    return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+      ? String.fromCodePoint(code)
+      : '\ufffd';
+  });
 }
 
 export function buildSegments(

@@ -19,7 +19,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@babel/parser": "8.1.7",
     "@babel/types": "8.1.6",
     "@weapp-convertor/compiler-config": "workspace:*",
     "@weapp-convertor/compiler-script": "workspace:*",
@@ -27,7 +26,6 @@
     "@weapp-convertor/compiler-template": "workspace:*",
     "@weapp-convertor/compiler-wxs": "workspace:*",
     "@weapp-convertor/core": "workspace:*",
-    "@weapp-convertor/runtime": "workspace:*",
     "@weapp-convertor/target-react-native": "workspace:*"
   },
   "private": true

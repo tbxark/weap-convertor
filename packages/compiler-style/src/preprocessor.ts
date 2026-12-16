@@ -1,4 +1,6 @@
-import less, { type LessLoadedFile, type LessPlugin } from 'less';
+import type { LessLoadedFile, LessPlugin } from 'less';
+import createLess from 'less/lib/less/index.js';
+import defaultOptions from 'less/lib/less/default-options.js';
 import * as sass from 'sass';
 import {
   applyResolveAlias,
@@ -53,7 +55,7 @@ function createVfsLessPlugin(
           currentDirectory: string,
         ): Promise<LessLoadedFile> {
           ctx.checkAborted();
-          if (isRemoteOrUnsupportedScheme(filename, ctx.options.resolveAlias)) {
+          if (isRemoteOrUnsupportedScheme(filename, ctx.aliases)) {
             ctx.addDiagnostic({
               code: DiagnosticCodes.STYLE_IMPORT_DENIED,
               severity: 'error',
@@ -89,6 +91,8 @@ function createVfsLessPlugin(
           for (const candidate of candidates) {
             if (await ctx.fs.exists(candidate)) {
               const contents = await ctx.fs.readText(candidate);
+              if (/@plugin\b/i.test(contents))
+                throw new Error('Less @plugin is disabled in imports');
               dependencies.add(candidate);
               return { contents, filename: candidate };
             }
@@ -106,7 +110,7 @@ function createVfsLessPlugin(
 async function resolveSassCandidate(
   ctx: CompilationContext,
   candidatePosix: string,
-): Promise<{ path: string; content: string; syntax: 'scss' | 'indented' | 'css' } | null> {
+): Promise<string | null> {
   const dir = dirnamePosix(candidatePosix);
   const lastSlash = candidatePosix.lastIndexOf('/');
   const baseName = lastSlash === -1 ? candidatePosix : candidatePosix.slice(lastSlash + 1);
@@ -130,10 +134,7 @@ async function resolveSassCandidate(
 
   for (const p of tryPaths) {
     if (!hasPathTraversal(p) && (await ctx.fs.exists(p))) {
-      const content = await ctx.fs.readText(p);
-      const foundExt = extnamePosix(p);
-      const syntax = foundExt === '.sass' ? 'indented' : foundExt === '.css' ? 'css' : 'scss';
-      return { path: p, content, syntax };
+      return p;
     }
   }
 
@@ -160,6 +161,22 @@ export async function preprocessStyle(
   }
 
   const ext = extnamePosix(normFile).toLowerCase();
+  const custom = ctx.preprocessors.get(ext);
+  if (custom) {
+    try {
+      const { css, dependencies, map } = await custom.compile(source, normFile);
+      return { css, dependencies, ...(map ? { sourceMap: map } : {}), originalFile: normFile };
+    } catch (error) {
+      ctx.addDiagnostic({
+        code: DiagnosticCodes.STYLE_PREPROCESS_ERROR,
+        severity: 'error',
+        blocking: true,
+        span: { file: normFile, start: 0, end: 0 },
+        message: 'Preprocessor failed for ' + normFile + ': ' + String(error),
+      });
+      return { css: '', dependencies: [], originalFile: normFile };
+    }
+  }
 
   if (ext === '.wxss' || ext === '.css' || ext === '') {
     return { css: source, dependencies: [], originalFile: normFile };
@@ -182,11 +199,15 @@ export async function preprocessStyle(
     const vfsPlugin = createVfsLessPlugin(ctx, normFile, dependencies);
 
     try {
+      // Use the host-independent Less engine. Only the virtual filesystem may load files.
+      const less = Object.assign(createLess({}, [], '4.9.1'), {
+        options: defaultOptions(),
+        PluginLoader: class {},
+      });
       const result = await less.render(source, {
         filename: normFile,
         javascriptEnabled: false,
         plugins: [vfsPlugin],
-        sourceMap: { outputSourceFiles: true },
       });
       return {
         css: result.css,
@@ -212,7 +233,7 @@ export async function preprocessStyle(
     const importer: sass.Importer<'async'> = {
       async canonicalize(url, context) {
         ctx.checkAborted();
-        if (isRemoteOrUnsupportedScheme(url, ctx.options.resolveAlias)) {
+        if (isRemoteOrUnsupportedScheme(url, ctx.aliases)) {
           ctx.addDiagnostic({
             code: DiagnosticCodes.STYLE_IMPORT_DENIED,
             severity: 'error',
@@ -244,7 +265,7 @@ export async function preprocessStyle(
         if (!found) {
           return null;
         }
-        return new URL(`vfs:///${found.path}`);
+        return new URL(`vfs:///${found}`);
       },
       async load(canonicalUrl) {
         if (canonicalUrl.protocol !== 'vfs:') {

@@ -1,0 +1,6 @@
+[submodule "refs/glass-easel"]
+	path = refs/glass-easel
+	url = https://github.com/wechat-miniprogram/glass-easel.git
+[submodule "refs/taro"]
+	path = refs/taro
+	url = https://github.com/NervJS/taro.git

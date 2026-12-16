@@ -10,7 +10,7 @@ const ALLOWED_INTERNAL_DEPS = {
   'compiler-style': ['@weapp-convertor/core'],
   'compiler-config': ['@weapp-convertor/core'],
   'compiler-wxs': ['@weapp-convertor/core'],
-  runtime: ['@weapp-convertor/core'],
+  runtime: [],
   'target-react-native': [
     '@weapp-convertor/core',
     '@weapp-convertor/runtime',
@@ -23,9 +23,9 @@ const ALLOWED_INTERNAL_DEPS = {
     '@weapp-convertor/compiler-style',
     '@weapp-convertor/compiler-config',
     '@weapp-convertor/compiler-wxs',
-    '@weapp-convertor/runtime',
     '@weapp-convertor/target-react-native',
   ],
+  'host-browser': ['@weapp-convertor/core', '@weapp-convertor/compiler'],
   node: ['@weapp-convertor/core', '@weapp-convertor/compiler'],
 };
 

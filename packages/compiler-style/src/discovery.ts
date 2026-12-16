@@ -29,7 +29,7 @@ export async function discoverStyleEntry(
   }
 
   const found: string[] = [];
-  for (const ext of STYLE_EXTENSIONS) {
+  for (const ext of new Set([...STYLE_EXTENSIONS, ...ctx.preprocessors.keys()])) {
     const candidate = `${normBase}${ext}`;
     if (await ctx.fs.exists(candidate)) {
       found.push(candidate);

@@ -11,10 +11,27 @@ export interface StyleBucketInput {
   selectors: string[];
   declarations: Record<string, StyleDeclarationIR>;
   hasRpx: boolean;
+  condition?: { classes: string[]; media?: string };
 }
 
 function renderStyleValue(val: StyleValueIR, options: CompileOptions): string | null {
   switch (val.kind) {
+    case 'motion':
+      return null;
+    case 'length': {
+      const rpxWidth =
+        options.rpxMode === 'fixed' ? String(options.fixedWidth ?? options.designWidth) : 'width';
+      return (
+        [
+          val.px && String(val.px),
+          val.rpx && `${val.rpx} * ${rpxWidth} / ${options.designWidth}`,
+          val.vw && `${val.vw} * width / 100`,
+          val.vh && `${val.vh} * height / 100`,
+        ]
+          .filter(Boolean)
+          .join(' + ') || '0'
+      );
+    }
     case 'number':
       if (val.unit === 'rpx') {
         if (options.rpxMode === 'fixed') {
@@ -30,7 +47,11 @@ function renderStyleValue(val: StyleValueIR, options: CompileOptions): string | 
     case 'string':
       return JSON.stringify(val.value);
     case 'unsupported':
-      return val.raw;
+      try {
+        return JSON.stringify(JSON.parse(val.raw));
+      } catch {
+        return null;
+      }
     case 'expression':
       return null;
   }
@@ -52,11 +73,15 @@ export async function generateStylesFile(
   const usesRpx = options.rpxMode !== 'fixed' && allBuckets.some((b) => b.hasRpx);
 
   const lines: string[] = ["import { StyleSheet } from 'react-native';", ''];
-  if (usesRpx) {
-    lines.push(`export function createStyles(width: number) {`);
-    lines.push(`  const rpx = (value: number) => (value * width) / ${options.designWidth};`);
+  const usesLengths = allBuckets.some((b) =>
+    Object.values(b.declarations).some((d) => d.value.kind === 'length'),
+  );
+  if (usesRpx || usesLengths) {
+    lines.push(`export function createStyles(width: number, height = width) {`);
+    if (usesRpx)
+      lines.push(`  const rpx = (value: number) => (value * width) / ${options.designWidth};`);
   } else {
-    lines.push(`export function createStyles(_width?: number) {`);
+    lines.push(`export function createStyles(_width?: number, _height?:number) {`);
   }
   lines.push(`  return StyleSheet.create({`);
 
@@ -68,6 +93,13 @@ export async function generateStylesFile(
         entries.push(`${prop}: ${rendered}`);
       }
     }
+    const display = bucket.declarations.display?.value;
+    if (
+      display?.kind === 'string' &&
+      display.value === 'flex' &&
+      !bucket.declarations.flexDirection
+    )
+      entries.push("flexDirection:'row'");
     if (entries.length > 0) {
       lines.push(`    ${bucket.styleKey}: { ${entries.join(', ')} },`);
     }

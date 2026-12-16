@@ -4,14 +4,12 @@ import {
   type CompileOptions,
   type ComponentIR,
   type GeneratedFile,
-  type ScriptIR,
 } from '@weapp-convertor/core';
 import { formatJson, formatTypeScript } from './format.js';
 
 export interface ProjectScaffoldInput {
   projectName: string;
   appConfig: AppConfigIR;
-  appScript?: ScriptIR;
   components?: ComponentIR[];
   extraDependencies: Record<string, string>;
   extraPermissions?: {
@@ -33,10 +31,15 @@ export async function generateProjectScaffold(
     options,
   } = input;
   const files: GeneratedFile[] = [];
+  const slug =
+    projectName
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'weapp-app';
 
   if (options.profile !== 'integration') {
     const pkgJson = {
-      name: projectName,
+      name: slug,
       version: '1.0.0',
       private: true,
       main: 'index.ts',
@@ -61,13 +64,16 @@ export async function generateProjectScaffold(
           ? { '@react-navigation/bottom-tabs': '^7.22.0' }
           : {}),
         ...(options.profile === 'expo' ? { expo: '~58.0.0' } : {}),
-        react: '19.3.1',
-        'react-native': '0.89.0',
+        react: options.profile === 'expo' ? '19.3.0' : '19.3.1',
+        'react-native': options.profile === 'expo' ? '0.88.2' : '0.89.0',
         'react-native-safe-area-context': '^5.3.0',
         'react-native-screens': '^4.9.0',
         ...extraDependencies,
       },
       devDependencies: {
+        ...(options.profile === 'bare' && extraDependencies['react-native-reanimated']
+          ? { '@react-native/babel-preset': '0.89.0' }
+          : {}),
         '@types/react': '^19.3.0',
         typescript: '^6.0.0',
       },
@@ -79,6 +85,14 @@ export async function generateProjectScaffold(
       content: formatJson(pkgJson),
     });
 
+    if (options.profile === 'bare' && extraDependencies['react-native-reanimated']) {
+      files.push({
+        path: 'babel.config.js',
+        kind: 'config',
+        content:
+          "module.exports = { presets: ['module:@react-native/babel-preset'], plugins: ['react-native-worklets/plugin'] };\n",
+      });
+    }
     if (options.profile === 'expo') {
       const iosInfoPlist =
         extraPermissions?.ios && Object.keys(extraPermissions.ios).length > 0
@@ -94,7 +108,7 @@ export async function generateProjectScaffold(
         content: formatJson({
           expo: {
             name: appConfig.window.navigationBarTitleText ?? projectName,
-            slug: projectName,
+            slug,
             version: '1.0.0',
             orientation: 'portrait',
             platforms: ['ios', 'android'],
@@ -119,83 +133,17 @@ export async function generateProjectScaffold(
           skipLibCheck: true,
           noEmit: true,
         },
-        include: ['App.tsx', 'src'],
+        include: ['index.ts', 'App.tsx', 'src'],
       }),
     });
   }
 
   // Generate navigation router under src/generated/navigation/AppNavigator.tsx
-  const tabRoutes = appConfig.routes.filter((r) => r.isTab);
+  const routeByPath = new Map(appConfig.routes.map((r) => [r.pagePath, r]));
+  const tabRoutes = (appConfig.tabBar?.list ?? []).flatMap(
+    (item) => routeByPath.get(item.pagePath) ?? [],
+  );
   const nonTabRoutes = appConfig.routes.filter((r) => !r.isTab);
-  const screenImports = appConfig.routes.map((r) => {
-    const compName = toPascalCase(r.pagePath);
-    return `import ${compName} from '../screens/${compName}';`;
-  });
-
-  const navLines: string[] = [
-    "import { useEffect } from 'react';",
-    "import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';",
-    "import { createNativeStackNavigator } from '@react-navigation/native-stack';",
-    ...(tabRoutes.length > 0
-      ? ["import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';"]
-      : []),
-    "import { registerNavigatorBridge } from '../runtime/adapters/navigation';",
-    ...screenImports,
-    '',
-    'export type RootStackParamList = Record<string, Record<string, string> | undefined>;',
-    'const Stack = createNativeStackNavigator<RootStackParamList>();',
-    ...(tabRoutes.length > 0 ? ['const Tab = createBottomTabNavigator();'] : []),
-    'export const navigationRef = createNavigationContainerRef<RootStackParamList>();',
-    '',
-  ];
-
-  if (tabRoutes.length > 0) {
-    navLines.push('function MainTabs() {');
-    navLines.push('  return (');
-    navLines.push('    <Tab.Navigator>');
-    for (const r of tabRoutes) {
-      const compName = toPascalCase(r.pagePath);
-      const tabItem = appConfig.tabBar?.list.find((item) => item.pagePath === r.pagePath);
-      const label = tabItem?.text ?? compName;
-      navLines.push(
-        `      <Tab.Screen name=${JSON.stringify(r.routeId)} component={${compName}} options={{ title: ${JSON.stringify(label)} }} />`,
-      );
-    }
-    navLines.push('    </Tab.Navigator>');
-    navLines.push('  );');
-    navLines.push('}');
-    navLines.push('');
-  }
-
-  navLines.push('export function AppNavigator() {');
-  navLines.push('  useEffect(() => {');
-  navLines.push('    registerNavigatorBridge({');
-  navLines.push('      navigate(routeId, params) {');
-  navLines.push('        if (navigationRef.isReady()) navigationRef.navigate(routeId, params);');
-  navLines.push('      },');
-  navLines.push('      replace(routeId, params) {');
-  navLines.push(
-    '        if (navigationRef.isReady()) navigationRef.reset({ index: 0, routes: [{ name: routeId, params }] });',
-  );
-  navLines.push('      },');
-  navLines.push('      goBack(delta) {');
-  navLines.push('        if (navigationRef.isReady()) {');
-  navLines.push(
-    '          for (let i = 0; i < delta && navigationRef.canGoBack(); i++) navigationRef.goBack();',
-  );
-  navLines.push('        }');
-  navLines.push('      },');
-  navLines.push('      switchTab(routeId) {');
-  navLines.push('        if (navigationRef.isReady()) navigationRef.navigate(routeId);');
-  navLines.push('      },');
-  navLines.push('      reLaunch(routeId, params) {');
-  navLines.push(
-    '        if (navigationRef.isReady()) navigationRef.reset({ index: 0, routes: [{ name: routeId, params }] });',
-  );
-  navLines.push('      },');
-  navLines.push('    });');
-  navLines.push('  }, []);');
-  navLines.push('');
   const entryRoute =
     appConfig.routes.find((r) => r.isEntry) ??
     (appConfig.entryPagePath
@@ -207,6 +155,90 @@ export async function generateProjectScaffold(
       ? '__tabs__'
       : entryRoute?.routeId;
 
+  const screenImports = appConfig.routes.map((r) => {
+    const compName = toPascalCase(r.pagePath);
+    return `import Screen${compName} from '../screens/${compName}';`;
+  });
+
+  const navLines: string[] = [
+    "import { useEffect } from 'react';",
+    "import { NavigationContainer, createNavigationContainerRef, CommonActions, StackActions } from '@react-navigation/native';",
+    "import { createNativeStackNavigator } from '@react-navigation/native-stack';",
+    ...(tabRoutes.length > 0
+      ? ["import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';"]
+      : []),
+    "import { registerNavigatorBridge } from '../runtime/adapters/navigation';",
+    ...screenImports,
+    '',
+    'export type RootStackParamList = Record<string, Record<string, string> | undefined>;',
+    'const tabIds = new Set<string>(' + JSON.stringify(tabRoutes.map((r) => r.routeId)) + ');',
+    'function destination(name: string, params?: Record<string, string>) {',
+    "  return tabIds.has(name) ? { name: '__tabs__', params: { screen: name, params } } : { name, params };",
+    '}',
+    'const Stack = createNativeStackNavigator<RootStackParamList>();',
+    ...(tabRoutes.length > 0 ? ['const Tab = createBottomTabNavigator();'] : []),
+    'export const navigationRef = createNavigationContainerRef<RootStackParamList>();',
+    '',
+  ];
+
+  if (tabRoutes.length > 0) {
+    navLines.push('function MainTabs() {');
+    navLines.push('  return (');
+    navLines.push(
+      entryRoute?.isTab
+        ? '    <Tab.Navigator initialRouteName=' + JSON.stringify(entryRoute.routeId) + '>'
+        : '    <Tab.Navigator>',
+    );
+    for (const r of tabRoutes) {
+      const compName = toPascalCase(r.pagePath);
+      const tabItem = appConfig.tabBar?.list.find((item) => item.pagePath === r.pagePath);
+      const label = tabItem?.text ?? compName;
+      navLines.push(
+        `      <Tab.Screen name=${JSON.stringify(r.routeId)} component={Screen${compName}} options={{ title: ${JSON.stringify(label)} }} />`,
+      );
+    }
+    navLines.push('    </Tab.Navigator>');
+    navLines.push('  );');
+    navLines.push('}');
+    navLines.push('');
+  }
+
+  navLines.push('export function AppNavigator() {');
+  navLines.push('  useEffect(() => {');
+  navLines.push('    registerNavigatorBridge({');
+  navLines.push(
+    "      pages() { return navigationRef.isReady() ? (navigationRef.getRootState()?.routes??[]).map(r => ({ route: r.name==='__tabs__' ? r.state?.routes[r.state.index??0]?.name??r.name:r.name, options: r.params })) : []; },",
+  );
+  navLines.push('      navigate(routeId, params) {');
+  navLines.push(
+    '        if (navigationRef.isReady()) { if (tabIds.has(routeId)) navigationRef.resetRoot({ index: 0, routes: [destination(routeId, params)] }); else navigationRef.dispatch(StackActions.push(routeId, params)); }',
+  );
+  navLines.push('      },');
+  navLines.push('      replace(routeId, params) {');
+  navLines.push(
+    '        if (navigationRef.isReady()) { if (tabIds.has(routeId)) navigationRef.resetRoot({ index: 0, routes: [destination(routeId, params)] }); else navigationRef.dispatch(StackActions.replace(routeId, params)); }',
+  );
+  navLines.push('      },');
+  navLines.push('      goBack(delta) {');
+  navLines.push('        if (navigationRef.isReady()) {');
+  navLines.push(
+    '          for (let i = 0; i < delta && navigationRef.canGoBack(); i++) navigationRef.goBack();',
+  );
+  navLines.push('        }');
+  navLines.push('      },');
+  navLines.push('      switchTab(routeId) {');
+  navLines.push(
+    "        if (navigationRef.isReady()) navigationRef.dispatch(CommonActions.navigate({name:'__tabs__',params:{screen:routeId},pop:true}));",
+  );
+  navLines.push('      },');
+  navLines.push('      reLaunch(routeId, params) {');
+  navLines.push(
+    '        if (navigationRef.isReady()) navigationRef.resetRoot({ index: 0, routes: [destination(routeId, params)] });',
+  );
+  navLines.push('      },');
+  navLines.push('    });');
+  navLines.push('  }, []);');
+  navLines.push('');
   navLines.push('  return (');
   navLines.push('    <NavigationContainer ref={navigationRef}>');
   navLines.push(
@@ -234,7 +266,7 @@ export async function generateProjectScaffold(
         ? `{ headerShown: false, title: ${JSON.stringify(title)} }`
         : `{ title: ${JSON.stringify(title)} }`;
     navLines.push(
-      `        <Stack.Screen name=${JSON.stringify(r.routeId)} component={${compName}} options={${screenOpts}} />`,
+      `        <Stack.Screen name=${JSON.stringify(r.routeId)} component={Screen${compName}} options={${screenOpts}} />`,
     );
   }
   navLines.push('      </Stack.Navigator>');
@@ -249,21 +281,77 @@ export async function generateProjectScaffold(
     content: await formatTypeScript(navLines.join('\n'), 'AppNavigator.tsx'),
   });
 
+  files.push({
+    path: 'src/generated/app/AppProvider.tsx',
+    kind: 'code',
+    content: await formatTypeScript(
+      `import {useEffect,useState,type ReactNode} from 'react';
+import {AppState} from 'react-native';
+import {AppContext} from '../runtime/adapters/app';
+import {appStore} from './appStore';
+interface AppEvents {onLaunch?(options:object):void;onShow?(options:object):void;onHide?():void}
+const events=appStore as typeof appStore & AppEvents;
+let launched=false;
+export function AppProvider({children}:{children:ReactNode}){
+ const [ready,setReady]=useState(false);
+ useEffect(()=>{
+   if(!launched){launched=true;events.onLaunch?.({});}
+   let active=false;
+   function update(next:boolean){
+    if(next===active)return;active=next;
+    if(next)events.onShow?.({});else events.onHide?.();
+   }
+   update(AppState.currentState!=='background'&&AppState.currentState!=='inactive');
+   const subscription=AppState.addEventListener('change',s=>update(s==='active'));
+   setReady(true);
+   return ()=>subscription.remove();
+ },[]);
+ return <AppContext.Provider value={appStore}>{ready?children:null}</AppContext.Provider>;
+}`,
+      'AppProvider.tsx',
+    ),
+  });
   if (options.profile !== 'integration') {
+    const entry =
+      options.profile === 'expo'
+        ? [
+            "import { registerRootComponent } from 'expo';",
+            "import App from './App';",
+            '',
+            'registerRootComponent(App);',
+          ]
+        : [
+            "import { AppRegistry } from 'react-native';",
+            "import App from './App';",
+            '',
+            'AppRegistry.registerComponent(' + JSON.stringify(toPascalCase(slug)) + ', () => App);',
+          ];
+    files.push({
+      path: 'index.ts',
+      kind: 'code',
+      content: await formatTypeScript(entry.join('\n'), 'index.ts'),
+    });
+
+    const gestures = Boolean(extraDependencies['react-native-gesture-handler']);
     const appTsx = [
-      "import { useMemo } from 'react';",
+      ...(gestures
+        ? ["import { GestureHandlerRootView } from 'react-native-gesture-handler';"]
+        : []),
+
       "import { SafeAreaProvider } from 'react-native-safe-area-context';",
       "import { AppNavigator } from './src/generated/navigation/AppNavigator';",
-      "import { AppContext } from './src/generated/runtime/adapters/app';",
+      "import { AppProvider } from './src/generated/app/AppProvider';",
       '',
       'export default function App() {',
-      '  const appInstance = useMemo(() => ({ globalData: {} }), []);',
+
       '  return (',
+      ...(gestures ? ['<GestureHandlerRootView style={{flex:1}}>'] : []),
       '    <SafeAreaProvider>',
-      '      <AppContext.Provider value={appInstance}>',
+      '      <AppProvider>',
       '        <AppNavigator />',
-      '      </AppContext.Provider>',
+      '      </AppProvider>',
       '    </SafeAreaProvider>',
+      ...(gestures ? ['</GestureHandlerRootView>'] : []),
       '  );',
       '}',
       '',

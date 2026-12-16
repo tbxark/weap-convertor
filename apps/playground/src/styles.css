@@ -99,6 +99,7 @@ body {
 }
 
 .pane {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -143,7 +144,7 @@ body {
   font-size: 13px;
   line-height: 1.5;
   resize: none;
-  outline: none;
+  outline-offset: -2px;
 }
 
 .code-view {
@@ -166,6 +167,7 @@ body {
 }
 
 .bottom-panel {
+  min-width: 0;
   padding: 10px 14px;
   overflow: auto;
   border-right: 1px solid #30363d;
@@ -179,7 +181,18 @@ body {
   color: #8b949e;
 }
 
+.diag-item:disabled {
+  cursor: default;
+}
+
 .diag-item {
+  display: block;
+  width: 100%;
+  color: inherit;
+  text-align: left;
+  font-family: inherit;
+  overflow-wrap: anywhere;
+  border: none;
   font-size: 12px;
   padding: 4px 8px;
   margin-bottom: 4px;

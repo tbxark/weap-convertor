@@ -1,9 +1,8 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runCli } from './index.js';
-import { handleApiCompile } from './serve.js';
 
 const tempDirs: string[] = [];
 
@@ -14,6 +13,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(tempDirs.splice(0).map((d) => fs.rm(d, { recursive: true, force: true })));
 });
 
@@ -25,6 +25,7 @@ describe('@weapp-convertor/cli', () => {
     await fs.writeFile(wxml, '<view class="card"><text>{{title}}</text></view>');
     await fs.writeFile(path.join(dir, 'card.wxss'), '.card { padding: 16rpx; }');
 
+    vi.spyOn(process.stdout, 'write').mockReturnValue(true);
     const code = await runCli([
       'node',
       'weapp-convertor',
@@ -43,23 +44,9 @@ describe('@weapp-convertor/cli', () => {
     expect(viewFile).toContain('<View style={styles.card}>');
   });
 
-  it('handles HTTP /api/compile requests cleanly in memory', async () => {
-    const res = await handleApiCompile({
-      kind: 'component',
-      componentName: 'Counter',
-      files: {
-        'index.wxml': '<view><text>{{count}}</text><button bindtap="inc">+</button></view>',
-        'index.js':
-          'Component({ data: { count: 0 }, methods: { inc() { this.setData({ count: this.data.count + 1 }); } } });',
-      },
-    });
-    expect(res.status).toBe('success');
-    expect(res.files.some((f) => f.path.endsWith('useCounter.ts'))).toBe(true);
-  });
-
-  it('supports --tier1 CLI flag for opt-in native adapters', async () => {
-    const dir = await makeTempDir('mp-cli-tier1-');
-    const out = await makeTempDir('mp-cli-tier1-out-');
+  it('automatically enables requested native adapters', async () => {
+    const dir = await makeTempDir('mp-cli-native-');
+    const out = await makeTempDir('mp-cli-native-out-');
     await fs.writeFile(path.join(dir, 'app.json'), JSON.stringify({ pages: ['pages/home/index'] }));
     await fs.mkdir(path.join(dir, 'pages/home'), { recursive: true });
     await fs.writeFile(
@@ -71,6 +58,7 @@ describe('@weapp-convertor/cli', () => {
       'Page({ data: { val: 10 }, onSlide(e) { this.setData({ val: e.detail.value }); } });',
     );
 
+    vi.spyOn(process.stdout, 'write').mockReturnValue(true);
     const code = await runCli([
       'node',
       'weapp-convertor',
@@ -78,7 +66,6 @@ describe('@weapp-convertor/cli', () => {
       dir,
       '--migration',
       'project',
-      '--tier1',
       '-o',
       out,
       '--format',
@@ -88,6 +75,20 @@ describe('@weapp-convertor/cli', () => {
     const manifest = JSON.parse(
       await fs.readFile(path.join(out, 'migration/manifest.json'), 'utf8'),
     ) as { dependencies: Record<string, string> };
-    expect(manifest.dependencies['@react-native-community/slider']).toBe('^4.5.0');
+    expect(manifest.dependencies['@react-native-community/slider']).toBe('5.2.1');
   });
+});
+
+it('fails before writing when a CLI option is invalid', async () => {
+  const dir = await makeTempDir('mp-cli-args-');
+  const out = path.join(dir, 'out');
+  vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  for (const args of [
+    ['--migration', 'typo'],
+    ['--format', 'xml'],
+    ['--rpx-mode', 'fixed'],
+  ]) {
+    expect(await runCli(['node', 'weapp-convertor', 'compile', dir, '-o', out, ...args])).toBe(2);
+  }
+  await expect(fs.stat(out)).rejects.toMatchObject({ code: 'ENOENT' });
 });

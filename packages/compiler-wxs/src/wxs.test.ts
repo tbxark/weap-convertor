@@ -55,7 +55,7 @@ describe('@weapp-convertor/compiler-wxs', () => {
     expect(features).toContain('wxs.globals');
     expect(ctx.getDiagnostics().every((d) => !d.blocking)).toBe(true);
     expect(mod.dependencies).toEqual(['pages/home/helper.wxs']);
-    expect(mod.code).toContain('import * as _wxs_dep_0 from "./helper"');
+    expect(mod.code).toContain('import * as _wxs_dep_0 from "./deps/pages/home/helper"');
     expect(mod.code).toContain('export default doubleIt');
     expect(mod.code).toContain('export { doubleIt }');
   });

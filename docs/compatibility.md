@@ -1,46 +1,32 @@
-# Compatibility Matrix & Roadmap
+# 支持范围与接入条件
 
-`weapp-convertor` parses WeChat MiniProgram sources into a platform-agnostic IR (v2) and emits native code through pluggable `TargetBackend` implementations (with React Native as the built-in target).
+## 工程和宿主
 
-## Implemented Capabilities
+| Profile       | 默认选择                                            | 仍需宿主处理                                        |
+| ------------- | --------------------------------------------------- | --------------------------------------------------- |
+| `expo`        | Expo 58、React Native 0.88.2、Expo 入口及原生适配器 | 权限描述、开发构建、签名、真机验证                  |
+| `bare`        | React Native 0.89.0、AppRegistry 和独立原生模块     | iOS/Android 工程、CLI、自动链接、权限及签名         |
+| `integration` | 可嵌入工程的源码和 Bare 适配器                      | 入口、依赖、导航、Provider、手势根节点及 Babel 配置 |
 
-- **WXML (`@weapp-convertor/compiler-template`)**:
-  - Length-preserving pre-masking + `htmlparser2` UTF-16 offset-preserving parsing
-  - Mustache interpolation tokenizer (nested braces, escaped quotes, unquoted `attr={{ expr }}`, inline `<wxs>` raw body, `<!...>` meta tags)
-  - Babel expression allowlist with WXML semantics (object shorthand `{{ a: 1, b }}`, bitwise `~` / `??`, automatic optional chaining `a?.b?.[k]`, blocking `eval`/`Function`/`constructor`/`__proto__`/`prototype`/arbitrary calls)
-  - Directives & prefixes: `wx:if` / `wx:elif` / `wx:else`, `wx:for` / `wx:for-item` / `wx:for-index` / `wx:key` (`id`, `*this`, index fallback warning; non-array `number`/`string`/`object` sources via `toWxmlEntries`), `let:*` scoped locals, `class:*`, `style:*`, `model:*` two-way bindings, `data-*` / `data:*`
-  - Templates & Slots: `<include>`, `<import>`, `<template name/is>`, `<slot>`, `<wxs>`
-  - Events: `bind*`, `catch*` (with propagation warning), `mut-bind:*`, `capture-*`
-  - Diagnostics (`MP1010` warnings) for non-portable prefixes (`mark:*`, `worklet:*`, `change:*`, `generic:*`, `slot:*`)
+原生能力默认按实际使用生成。可通过 `capabilities` 禁用能力或指定具体 API 的 Provider。插件通过 `registerApi`、`registerComponent`、`registerDependency` 注册映射。替换已有规则时按接口传入 `{ override: true }`。插件代码在宿主中执行，变更实现时同步更新 `cacheKey`，未声明缓存键的插件会禁用跨编译复用。
 
-- **Script (`@weapp-convertor/compiler-script`)**:
-  - `Page`, `Component`, `App`, `Behavior` unshadowed registration detection (including `Component()`-written Pages)
-  - `behaviors` DAG merging (`wx://form-field`, `wx://component-export`, local `.js`/`.ts` modules with recursive plain-object `shallowMerge` for `data`)
-  - `this` scope & alias (`const self = this`) analysis, `this.data`, `this.setData`, `this.triggerEvent`, `observers` (including `'a, b'` & `'**'`), `properties.*.observer(newVal, oldVal)` on prop updates, `lifetimes` / `pageLifetimes`, `options.pureDataPattern`, `externalClasses`, `wx.*` aliases
-  - `stateMode: auto | hooks | store` with `useEffect` mount/unmount lifecycle lowering and exported `onPullDownRefresh` / `onReachBottom` / `onPageScroll` callbacks
-  - Diagnostics for manual instance/tree capabilities (`relations`, `selectComponent`, `getOpenerEventChannel`, `definitionFilter`, `export()`)
+| 能力       | Expo                                           | Bare 和 integration                   |
+| ---------- | ---------------------------------------------- | ------------------------------------- |
+| 文件和传输 | `expo-file-system/legacy`                      | `react-native-fs`                     |
+| 剪贴板     | `expo-clipboard`                               | `@react-native-clipboard/clipboard`   |
+| 定位       | `expo-location`                                | `@react-native-community/geolocation` |
+| 相册       | `expo-image-picker`                            | `react-native-image-picker`           |
+| 同步存储   | MMKV，需原生开发构建                           | MMKV                                  |
+| 动画和拖动 | Reanimated、Worklets，拖动另需 Gesture Handler | 同左，Worklets 的 Babel 插件放在最后  |
 
-- **Styles (`@weapp-convertor/compiler-style`)**:
-  - `.wxss`, `.css`, `.less` (VFS-jailed `AbstractFileManager`, `javascriptEnabled: false`, `@plugin` blocked), `.scss` / `.sass` (VFS-jailed custom importer)
-  - PostCSS + `postcss-selector-parser` + `postcss-value-parser` + `css-to-react-native`
-  - Specificity `[id, class, tag]`, `!important`, source order cascade, `:host` & `page` root containers, `styleIsolation`, `rpx` responsive/fixed/prop lowering
+`wx.env.USER_DATA_PATH`、文件管理器子集、上传下载、进度和取消使用宿主文件系统。业务需要验证 URI、权限拒绝、取消时序及大文件。媒体适配器打开系统相册。相机、高级选择器、支付和平台专用服务需要独立接入。请核对 `report.json` 中的依赖与权限。
 
-- **Config (`@weapp-convertor/compiler-config`)**:
-  - `app.json` (`pages`, `subPackages`/`subpackages`, `entryPagePath`, `resolveAlias` across all stages, `window.navigationStyle: 'custom'`, global `usingComponents`, `tabBar`, `permission`, `requiredPrivateInfos`)
-  - Page/Component JSON (`usingComponents`, `componentPlaceholder`, `styleIsolation`, `multipleSlots`, `externalClasses`, `navigationStyle`), external/npm component View stubs
+## 转换边界
 
-- **WXS (`@weapp-convertor/compiler-wxs`)**:
-  - Inline & external `.wxs` subset validation (blocking security rules + ES5 subset & stdlib global warnings)
-  - Strict TypeScript lowering (`getDate`, `getRegExp`, CommonJS `module.exports = ...` / `module.exports = ident`, transitive `require()` ESM graph)
-
-- **Target React Native (`@weapp-convertor/target-react-native` + `@weapp-convertor/runtime`)**:
-  - Builtins (Tier 0, zero extra native deps): `view`, `text`, `image`, `block`, `button`, `input`, `textarea`, `scroll-view`, `switch`, `navigator`, `cover-view`, `cover-image`, `form`, `label`, `swiper` (`ScrollView` horizontal paging), `swiper-item` (`View`), `progress`, `checkbox`, `checkbox-group`, `radio`, `radio-group`, `rich-text`
-  - Built-in adapters (Tier 0): `wx.request`, `wx.uploadFile`, `wx.downloadFile`, `wx.getStorage`/`setStorage`/`removeStorage`, `wx.showToast`/`hideToast`/`showLoading`/`hideLoading`/`showModal`, `wx.navigateTo`/`redirectTo`/`navigateBack`/`switchTab`/`reLaunch`, `wx.getSystemInfo*`/`getWindowInfo`/`getDeviceInfo`/`getAppBaseInfo`
-  - Opt-in Tier 1 native plugin (`createReactNativeTier1Plugin()`): `slider`, `picker`, `picker-view`, `picker-view-column`, `wx.getStorageSync`/`setStorageSync`/`removeStorageSync` (MMKV), `wx.setClipboardData`/`getClipboardData`, `wx.getLocation`, `wx.chooseImage`/`chooseMedia`, `wx.getNetworkType`/`onNetworkStatusChange` (injecting dependencies & Expo `app.json` permissions only when used)
-  - Standalone Expo / bare / integration project scaffolding with React Navigation stack & bottom tabs
-
-## Remaining / Future Hardening Scope
-
-- **Native & Plugin Components**: `map`, `canvas`, `video`, `web-view`, `camera`, `live-player`, `live-pusher`, `movable-area`, `movable-view` require user-registered `ComponentRule` plugins or manual native views (`slider`, `picker`, `picker-view` are supported via opt-in `createReactNativeTier1Plugin()`).
-- **Native Device & Auth APIs**: `wx.login`, `wx.getUserProfile`, `wx.requestPayment`, and `wx.getFileSystemManager` require explicit native adapters (`manual` diagnostics in strict mode); sync storage, clipboard, location, media picker, and network listeners are supported via opt-in `createReactNativeTier1Plugin()`.
-- **Target Expansion & Device QA**: Additional non-RN `TargetBackend` implementations (e.g. Web/Flutter) and iOS/Android simulator visual verification.
+- 项目模式从静态 `App({...})`、页面与组件出发。支持相对路径、别名、静态 import/export、字符串 require 和常见 CommonJS 导出。动态模块路径、复杂循环初始化、运行时注册和 npm 原生兼容性需人工检查。单组件模式没有完整项目模块图。
+- 页面显示与隐藏使用导航焦点和 AppState。下拉刷新等页面事件还需要宿主控件接入。同步读取、回调和观察者影响 hooks 或 store 的选择。
+- WXML 支持条件、循环、include、命名模板、静态模板注册表、插槽及常用绑定。动态模板只能命中注册表中的名称。WXS 和脚本按可推断的类型转换，类型降级位置见报告。
+- 样式支持 WXSS、CSS、Less、Sass 和 SCSS。处理常见选择器、文本继承、rpx、简单 CSS 变量、加减形式的长度 calc、vw/vh 以及单一 min-width 或 max-width 的 px 媒体查询。视口高度请使用响应式模式和外部样式表。动态祖先选择器、复杂变量作用域和完整 CSS 布局需要逐屏核对。
+- 动画支持常见单条 transition、关键帧的 opacity 和部分 transform，以及 `wx.createAnimation` 的常用链式操作与 step。多动画组合、每步独立缓动和复杂变换需要人工处理。
+- 触摸回调映射活动触点及变化触点。自动拖动要求 View 的 translate 直接读取两个状态字段，touchmove 只把首个触点的 clientX 和 clientY 写入对应字段。包含额外业务逻辑的 Worklet 会产生阻塞诊断。
+- `src/custom` 中的占位组件和 API 需要实现。保留占位文件并不会使任务自动完成。编译覆盖率统计识别到的结构，界面与业务行为仍需运行验证。

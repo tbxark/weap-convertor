@@ -22,8 +22,10 @@
     "@babel/parser": "8.1.7",
     "@babel/types": "8.1.6",
     "@weapp-convertor/core": "workspace:*",
-    "domhandler": "5.0.3",
     "htmlparser2": "12.0.0"
   },
-  "private": true
+  "private": true,
+  "devDependencies": {
+    "domhandler": "5.0.3"
+  }
 }

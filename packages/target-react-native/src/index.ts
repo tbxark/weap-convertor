@@ -6,5 +6,9 @@ export * from './view-codegen.js';
 export * from './controller-codegen.js';
 export * from './project-codegen.js';
 export * from './sourcemap.js';
-export * from './tier1-plugin.js';
+export * from './providers.js';
 export * from './backend.js';
+export {
+  defineComponentMapping,
+  defineProvider as defineNativeProvider,
+} from '@weapp-convertor/core';

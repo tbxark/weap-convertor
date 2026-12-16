@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { createCompilationContext, normalizeCompileOptions } from '@weapp-convertor/core';
-import { analyzeTemplateScope, parseWxml, tokenizeInterpolation } from './index.js';
+import {
+  analyzeTemplateScope,
+  parseWxml,
+  tokenizeInterpolation,
+  decodeWxmlEntities,
+} from './index.js';
 
 function makeCtx() {
   return createCompilationContext(normalizeCompileOptions({}, 'view'));
@@ -146,4 +151,21 @@ describe('@weapp-convertor/compiler-template', () => {
     expect(scope.freeVariables).toContain('user');
     expect(scope.freeVariables).not.toContain('student');
   });
+});
+
+it('recovers from a stray slash and invalid character references', () => {
+  const ctx = makeCtx();
+  parseWxml('<view / broken />', 'broken.wxml', ctx);
+  expect(ctx.getDiagnostics().map((d) => d.code)).toContain('MP1004');
+  expect(decodeWxmlEntities('&#x110000; &amp;quot; &#128075;')).toBe('\ufffd &quot; 👋');
+});
+
+it('keeps comparisons, nested braces and markup strings inside text expressions', () => {
+  const ctx = makeCtx();
+  const source = '<text>👋 {{a<b ? {name: "}}<b>"}.name : c}}</text><view/>';
+  const { nodes } = parseWxml(source, 'compare.wxml', ctx);
+  expect(ctx.getDiagnostics()).toEqual([]);
+  expect(nodes).toHaveLength(2);
+  expect(nodes[1]?.span.start).toBe(source.indexOf('<view'));
+  expect(analyzeTemplateScope(nodes).freeVariables.sort()).toEqual(['a', 'b', 'c']);
 });

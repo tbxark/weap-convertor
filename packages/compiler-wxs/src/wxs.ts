@@ -6,6 +6,7 @@ import {
   basenamePosix,
   createNodeId,
   DiagnosticCodes,
+  annotateParameter,
   dirnamePosix,
   hasPathTraversal,
   normalizePosixPath,
@@ -80,7 +81,7 @@ const ALLOWED_WXS_GLOBALS = new Set([
 
 export function getWxsDependencyTargetFile(resolvedSourceFile: string): string {
   const norm = normalizePosixPath(resolvedSourceFile);
-  return `src/generated/wxs/${sanitizeIdentifier(basenamePosix(norm, '.wxs'), 'dep')}.ts`;
+  return 'src/generated/wxs/deps/' + norm.replace(/\.wxs$/, '') + '.ts';
 }
 
 function nodeSpan(node: t.Node, file: string): SourceSpan {
@@ -282,7 +283,7 @@ export async function compileWxsModule(
       }
       if (!p.isReferencedIdentifier()) return;
       if (p.node.name.startsWith('_wxs_dep_')) return;
-      if (p.scope.hasBinding(p.node.name)) return;
+      if (p.scope.getBinding(p.node.name)) return;
 
       if (FORBIDDEN_WXS_GLOBALS.has(p.node.name)) {
         ctx.addDiagnostic({
@@ -308,15 +309,16 @@ export async function compileWxsModule(
       }
     },
     MemberExpression(p) {
-      if (
-        !p.node.computed &&
-        t.isIdentifier(p.node.property) &&
-        FORBIDDEN_PROPS.has(p.node.property.name)
-      ) {
+      const key = t.isStringLiteral(p.node.property)
+        ? p.node.property.value
+        : !p.node.computed && t.isIdentifier(p.node.property)
+          ? p.node.property.name
+          : undefined;
+      if (key && FORBIDDEN_PROPS.has(key)) {
         ctx.addDiagnostic({
           code: DiagnosticCodes.WXS_UNSUPPORTED_SYNTAX,
           severity: 'error',
-          message: `Forbidden property access ".${p.node.property.name}" in WXS`,
+          message: `Forbidden property access ".${key}" in WXS`,
           span: nodeSpan(p.node, normSource),
           feature: 'wxs.security',
           blocking: true,
@@ -369,146 +371,101 @@ export async function compileWxsModule(
 
   // Transform CommonJS `module.exports = { ... }` / `module.exports.fn = ...` and `var` -> TS exports
   const outStatements: t.Statement[] = [];
-  const fnDefs = new Map<string, t.FunctionDeclaration>();
-  const varDecls = new Map<string, t.VariableDeclarator>();
-
+  const functions = new Map<string, t.FunctionDeclaration>();
+  const locals = new Set<string>();
   for (const stmt of ast.program.body) {
     if (t.isFunctionDeclaration(stmt) && stmt.id) {
-      fnDefs.set(stmt.id.name, stmt);
-      outStatements.push(stmt);
-      continue;
+      functions.set(stmt.id.name, stmt);
+      locals.add(stmt.id.name);
     }
     if (t.isVariableDeclaration(stmt)) {
-      for (const decl of stmt.declarations) {
-        if (t.isIdentifier(decl.id)) {
-          varDecls.set(decl.id.name, decl);
-        }
-      }
+      for (const decl of stmt.declarations) if (t.isIdentifier(decl.id)) locals.add(decl.id.name);
+    }
+  }
+
+  function emitExport(name: string, value: t.Expression) {
+    const fn = t.isIdentifier(value)
+      ? functions.get(value.name)
+      : t.isFunction(value)
+        ? value
+        : undefined;
+    exportsList.push({
+      name,
+      kind: fn ? 'function' : 'value',
+      params: fn?.params.map((p) => (t.isIdentifier(p) ? p.name : 'arg')) ?? [],
+    });
+    // Keep local bindings intact when an exported property has the same name.
+    const exported = t.isValidIdentifier(name, false) ? t.identifier(name) : t.stringLiteral(name);
+    if (t.isIdentifier(value) && locals.has(value.name)) {
+      outStatements.push(t.exportNamedDeclaration(null, [t.exportSpecifier(value, exported)]));
+      return;
+    }
+    let local = name;
+    while (!t.isValidIdentifier(local) || locals.has(local)) {
+      local = '_' + sanitizeIdentifier(local, 'value');
+    }
+    locals.add(local);
+    const declaration = t.variableDeclaration('const', [
+      t.variableDeclarator(t.identifier(local), value),
+    ]);
+    if (local === name) outStatements.push(t.exportNamedDeclaration(declaration));
+    else
+      outStatements.push(
+        declaration,
+        t.exportNamedDeclaration(null, [t.exportSpecifier(t.identifier(local), exported)]),
+      );
+  }
+
+  for (const stmt of ast.program.body) {
+    if (
+      !t.isExpressionStatement(stmt) ||
+      !t.isAssignmentExpression(stmt.expression, { operator: '=' })
+    ) {
       outStatements.push(stmt);
       continue;
     }
-
-    // Check `module.exports = { ... }`
-    if (
-      t.isExpressionStatement(stmt) &&
-      t.isAssignmentExpression(stmt.expression) &&
-      t.isMemberExpression(stmt.expression.left) &&
-      t.isIdentifier(stmt.expression.left.object, { name: 'module' }) &&
-      t.isIdentifier(stmt.expression.left.property, { name: 'exports' })
-    ) {
-      const rhs = stmt.expression.right;
-      if (t.isObjectExpression(rhs)) {
-        for (const prop of rhs.properties) {
-          if (t.isObjectProperty(prop) && !prop.computed && t.isIdentifier(prop.key)) {
-            const exportName = prop.key.name;
-            if (t.isIdentifier(prop.value)) {
-              const fn = fnDefs.get(prop.value.name);
-              if (fn) {
-                exportsList.push({
-                  name: exportName,
-                  kind: 'function',
-                  params: fn.params.map((p) => (t.isIdentifier(p) ? p.name : 'arg')),
-                });
-              } else {
-                exportsList.push({ name: exportName, kind: 'value', params: [] });
-              }
-              if (exportName === prop.value.name) {
-                outStatements.push(
-                  t.exportNamedDeclaration(null, [
-                    t.exportSpecifier(t.identifier(prop.value.name), t.identifier(exportName)),
-                  ]),
-                );
-              } else {
-                outStatements.push(
-                  t.exportNamedDeclaration(
-                    t.variableDeclaration('const', [
-                      t.variableDeclarator(t.identifier(exportName), prop.value),
-                    ]),
-                  ),
-                );
-              }
-            } else if (
-              t.isFunctionExpression(prop.value) ||
-              t.isArrowFunctionExpression(prop.value)
-            ) {
-              exportsList.push({
-                name: exportName,
-                kind: 'function',
-                params: prop.value.params.map((p) => (t.isIdentifier(p) ? p.name : 'arg')),
-              });
-              outStatements.push(
-                t.exportNamedDeclaration(
-                  t.variableDeclaration('const', [
-                    t.variableDeclarator(t.identifier(exportName), prop.value),
-                  ]),
-                ),
-              );
-            } else if (t.isExpression(prop.value)) {
-              exportsList.push({ name: exportName, kind: 'value', params: [] });
-              outStatements.push(
-                t.exportNamedDeclaration(
-                  t.variableDeclaration('const', [
-                    t.variableDeclarator(t.identifier(exportName), prop.value),
-                  ]),
-                ),
-              );
-            }
+    const { left, right } = stmt.expression;
+    const isModuleExports = (node: t.Node) =>
+      t.isMemberExpression(node, { computed: false }) &&
+      t.isIdentifier(node.object, { name: 'module' }) &&
+      t.isIdentifier(node.property, { name: 'exports' });
+    if (isModuleExports(left)) {
+      if (t.isObjectExpression(right)) {
+        for (const prop of right.properties) {
+          if (
+            t.isObjectProperty(prop) &&
+            !prop.computed &&
+            t.isExpression(prop.value) &&
+            (t.isIdentifier(prop.key) || t.isStringLiteral(prop.key))
+          ) {
+            emitExport(t.isIdentifier(prop.key) ? prop.key.name : prop.key.value, prop.value);
+          } else {
+            ctx.addDiagnostic({
+              code: DiagnosticCodes.WXS_UNSUPPORTED_SYNTAX,
+              severity: 'error',
+              blocking: true,
+              feature: 'wxs.exports',
+              message: 'Expected a static WXS export property',
+              span: nodeSpan(prop, normSource),
+            });
           }
         }
-      } else if (t.isIdentifier(rhs)) {
-        const fn = fnDefs.get(rhs.name);
-        if (fn) {
-          exportsList.push({
-            name: rhs.name,
-            kind: 'function',
-            params: fn.params.map((p) => (t.isIdentifier(p) ? p.name : 'arg')),
-          });
-        } else {
-          exportsList.push({ name: rhs.name, kind: 'value', params: [] });
-        }
-        outStatements.push(t.exportDefaultDeclaration(rhs));
-        outStatements.push(
-          t.exportNamedDeclaration(null, [
-            t.exportSpecifier(t.identifier(rhs.name), t.identifier(rhs.name)),
-          ]),
-        );
+      } else {
+        outStatements.push(t.exportDefaultDeclaration(right));
+        if (t.isIdentifier(right)) emitExport(right.name, right);
       }
-      continue;
-    }
-
-    // Check `module.exports.foo = ...`
-    if (
-      t.isExpressionStatement(stmt) &&
-      t.isAssignmentExpression(stmt.expression) &&
-      t.isMemberExpression(stmt.expression.left) &&
-      t.isMemberExpression(stmt.expression.left.object) &&
-      t.isIdentifier(stmt.expression.left.object.object, { name: 'module' }) &&
-      t.isIdentifier(stmt.expression.left.object.property, { name: 'exports' }) &&
-      !stmt.expression.left.computed &&
-      t.isIdentifier(stmt.expression.left.property)
+    } else if (
+      t.isMemberExpression(left) &&
+      !left.computed &&
+      t.isIdentifier(left.property) &&
+      (isModuleExports(left.object) || t.isIdentifier(left.object, { name: 'exports' }))
     ) {
-      const exportName = stmt.expression.left.property.name;
-      const rhs = stmt.expression.right;
-      const isFn = t.isFunctionExpression(rhs) || t.isArrowFunctionExpression(rhs);
-      exportsList.push({
-        name: exportName,
-        kind: isFn ? 'function' : 'value',
-        params: isFn ? rhs.params.map((p) => (t.isIdentifier(p) ? p.name : 'arg')) : [],
-      });
-      outStatements.push(
-        t.exportNamedDeclaration(
-          t.variableDeclaration('const', [t.variableDeclarator(t.identifier(exportName), rhs)]),
-        ),
-      );
-      continue;
+      emitExport(left.property.name, right);
+    } else {
+      outStatements.push(stmt);
     }
-
-    outStatements.push(stmt);
   }
 
-  // Add explicit TypeScript parameter types `(p: any)` -> `(p: unknown)`? Wait: WXS doesn't have TS annotations;
-  // generate `// @ts-nocheck` or infer basic `any`/`unknown`? SPEC §15 says: "默认 strict 产物必须无隐式 any".
-  // So for untyped WXS function params without TS types, emit explicit `: any`? No, emit explicit `: unknown` or typed JSDoc / parameter annotations if simple, OR annotate WXS parameters with `any` only when needed? Wait: SPEC §5.4 says "不生成 any". Let's annotate WXS function params with `: any`? Wait no: WXS code does arithmetic or string ops like `val.toFixed(2)` which wouldn't compile on `unknown` without narrowing! Let's check: in WXS `.ts`, `string | number` or `number` when arithmetic/toFixed is used, or `// eslint-disable-next-line @typescript-eslint/no-explicit-any` with explicit type? Wait: let's inspect parameter usage to infer `number` / `string` / `Record<string, unknown>` where clear, and add `export type WxsValue = any;`? No, SPEC §15 explicitly says "无隐式 any（原输入显式 any 单独报告）" — notice *implicit* any (`noImplicitAny`)! Adding explicit `: number | string` or `: any` satisfies `noImplicitAny`, and inferring `number` when used with `+`/`-`/`*`/`/`/`toFixed` or `string` when used with `.slice`/`.trim` makes generated TS strict-clean even without `any`!
   const importStmts: t.Statement[] = [];
   for (const [depTarget, alias] of depImports.entries()) {
     const rel = relativePosix(dirnamePosix(resolvedTargetFile), depTarget.replace(/\.ts$/, ''));
@@ -521,20 +478,13 @@ export async function compileWxsModule(
   }
   const programAst = t.program([...importStmts, ...outStatements]);
 
-  // Add explicit `: number` / `: string` / `: unknown` on untyped function params so `tsc --strict` passes with zero implicit any
+  // Preserve identity helpers and recognize common string operations.
   traverse(t.file(programAst), {
-    FunctionDeclaration(p) {
+    Function(p) {
       for (const param of p.node.params) {
-        if (t.isIdentifier(param) && !param.typeAnnotation) {
-          param.typeAnnotation = t.tsTypeAnnotation(t.tsNumberKeyword());
-        }
-      }
-    },
-    FunctionExpression(p) {
-      for (const param of p.node.params) {
-        if (t.isIdentifier(param) && !param.typeAnnotation) {
-          param.typeAnnotation = t.tsTypeAnnotation(t.tsNumberKeyword());
-        }
+        if (!t.isIdentifier(param) || param.typeAnnotation) continue;
+        const refs = p.scope.getBinding(param.name)?.referencePaths ?? [];
+        annotateParameter(param, refs, normSource, ctx);
       }
     },
   });

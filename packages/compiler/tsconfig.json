@@ -7,13 +7,26 @@
   "include": ["src"],
   "exclude": ["src/**/*.test.ts"],
   "references": [
-    { "path": "../core" },
-    { "path": "../compiler-template" },
-    { "path": "../compiler-script" },
-    { "path": "../compiler-style" },
-    { "path": "../compiler-config" },
-    { "path": "../compiler-wxs" },
-    { "path": "../runtime" },
-    { "path": "../target-react-native" }
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../compiler-template"
+    },
+    {
+      "path": "../compiler-script"
+    },
+    {
+      "path": "../compiler-style"
+    },
+    {
+      "path": "../compiler-config"
+    },
+    {
+      "path": "../compiler-wxs"
+    },
+    {
+      "path": "../target-react-native"
+    }
   ]
 }

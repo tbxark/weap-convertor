@@ -36,6 +36,7 @@ export interface AttributeIR {
 }
 
 export interface EventIR {
+  worklet?: boolean;
   name: string;
   handler: string;
   mode: 'bind' | 'catch';
@@ -67,7 +68,7 @@ export type UiNode = Origin &
         body: UiNode[];
       }
     | { kind: 'slot'; name: string | null }
-    | { kind: 'template-call'; name: string; data?: Expr }
+    | { kind: 'template-call'; name: string; selector?: Expr; data?: Expr }
     | { kind: 'template-def'; name: string; body: UiNode[] }
     | { kind: 'include'; src: string }
     | { kind: 'import'; src: string }
@@ -142,6 +143,7 @@ export interface ScriptImportIR {
 }
 
 export interface ScriptIR {
+  source?: string;
   registration: 'page' | 'component' | 'app' | 'behavior' | 'none';
   original: File;
   state: StateFieldIR[];
@@ -172,6 +174,15 @@ export interface ScriptIR {
 }
 
 export type StyleValueIR =
+  | { kind: 'length'; px: number; rpx: number; vw: number; vh: number }
+  | {
+      kind: 'motion';
+      duration: string;
+      timing: string;
+      target: string;
+      iterations?: number | 'infinite';
+      frames?: Record<string, Record<string, unknown>>;
+    }
   | { kind: 'number'; value: number; unit: 'px' | 'rpx' | 'unitless' }
   | { kind: 'percent'; value: number }
   | { kind: 'string'; value: string }
@@ -208,7 +219,9 @@ export interface StyleRuleIR extends Origin {
 export interface ComponentConfigIR {
   component: boolean;
   usingComponents: Record<string, string>;
+  localComponentTags?: string[];
   componentPlaceholder?: Record<string, string>;
+  componentFallbacks?: Record<string, string>;
   styleIsolation:
     'isolated' | 'apply-shared' | 'shared' | 'page-isolated' | 'page-apply-shared' | 'page-shared';
   addGlobalClass: boolean;
@@ -263,6 +276,7 @@ export interface AppConfigIR {
     list: TabBarItemIR[];
   };
   usingComponents: Record<string, string>;
+  localComponentTags?: string[];
   permission: Record<string, { desc: string }>;
   requiredPrivateInfos: string[];
   routes: RouteIR[];

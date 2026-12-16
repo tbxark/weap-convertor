@@ -1,39 +1,60 @@
-import type { CompilerPlugin } from '@weapp-convertor/core';
+import type { CompileOptions, CompilerPlugin } from '@weapp-convertor/core';
 
-export interface Tier1PluginOptions {
-  syncStorage?: boolean;
-  pickersAndSliders?: boolean;
-  clipboard?: boolean;
-  location?: boolean;
-  media?: boolean;
-  network?: boolean;
-}
-
-/**
- * Official opt-in Tier 1 React Native native adapter plugin.
- * Registers native providers for sync storage, sliders/pickers, clipboard,
- * location, media picker, and network status while injecting package dependencies
- * and Expo app.json permissions only when actually used.
- */
-export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): CompilerPlugin {
-  const enableSyncStorage = options.syncStorage ?? true;
-  const enablePickers = options.pickersAndSliders ?? true;
-  const enableClipboard = options.clipboard ?? true;
-  const enableLocation = options.location ?? true;
-  const enableMedia = options.media ?? true;
-  const enableNetwork = options.network ?? true;
-
+import { BUILTIN_API_RULES } from './registry.js';
+export function nativeCapabilities(options: CompileOptions): CompilerPlugin {
+  const enabled = (id: string) => options.capabilities?.[id] !== false;
+  const enableSyncStorage = enabled('storage'),
+    enablePickers = enabled('controls'),
+    enableClipboard = enabled('clipboard'),
+    enableLocation = enabled('location'),
+    enableMedia = enabled('media'),
+    enableNetwork = enabled('network');
   return {
-    name: 'react-native-tier1-native',
+    name: 'react-native-providers',
     apiVersion: 2,
     setup(api) {
+      for (const rule of Object.values(BUILTIN_API_RULES)) api.registerApi(rule);
+      api.registerApi(
+        {
+          name: 'wx.createAnimation',
+          helperCall: 'wxCreateAnimation',
+          support: 'adapter',
+          capabilities: ['motion'],
+          adapterTemplate: 'adapters/animation',
+          dependencies: { 'react-native-reanimated': '4.7.1', 'react-native-worklets': '0.13.0' },
+        },
+        { override: true },
+      );
+      const fileDeps: Record<string, string> =
+        options.profile === 'expo'
+          ? { 'expo-file-system': '~58.0.18' }
+          : { 'react-native-fs': '2.20.0' };
+      for (const [name, helperCall] of [
+        ['wx.getFileSystemManager', 'wxGetFileSystemManager'],
+        ['wx.env.USER_DATA_PATH', 'USER_DATA_PATH'],
+        ['wx.downloadFile', 'wxDownloadFile'],
+        ['wx.uploadFile', 'wxUploadFile'],
+      ] as const) {
+        api.registerApi(
+          {
+            name,
+            helperCall,
+            support: enabled('filesystem') ? 'adapter' : 'manual',
+            capabilities: ['filesystem'],
+            dependencies: enabled('filesystem') ? fileDeps : {},
+            adapterTemplate: 'adapters/transfer',
+          },
+          { override: true },
+        );
+      }
+
       if (enablePickers) {
         api.registerComponent(
           {
             tag: 'slider',
             rnComponent: 'WxSlider',
-            importFrom: '__runtime__/components/tier1',
-            dependencies: { '@react-native-community/slider': '^4.5.0' },
+            importFrom: '__runtime__/components/slider',
+            dependencies: { '@react-native-community/slider': '5.2.1' },
             propMap: {
               id: 'nativeID',
               min: 'min',
@@ -57,8 +78,8 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
           {
             tag: 'picker',
             rnComponent: 'WxPicker',
-            importFrom: '__runtime__/components/tier1',
-            dependencies: { '@react-native-picker/picker': '^2.11.0' },
+            importFrom: '__runtime__/components/picker',
+            dependencies: { '@react-native-picker/picker': '2.11.4' },
             propMap: {
               id: 'nativeID',
               range: 'range',
@@ -78,8 +99,8 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
           {
             tag: 'picker-view',
             rnComponent: 'WxPickerView',
-            importFrom: '__runtime__/components/tier1',
-            dependencies: { '@react-native-picker/picker': '^2.11.0' },
+            importFrom: '__runtime__/components/picker',
+            dependencies: { '@react-native-picker/picker': '2.11.4' },
             propMap: { id: 'nativeID' },
             unsupportedAttrs: ['value', 'indicator-style', 'indicator-class', 'mask-style'],
           },
@@ -90,8 +111,8 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
           {
             tag: 'picker-view-column',
             rnComponent: 'WxPickerViewColumn',
-            importFrom: '__runtime__/components/tier1',
-            dependencies: { '@react-native-picker/picker': '^2.11.0' },
+            importFrom: '__runtime__/components/picker',
+            dependencies: { '@react-native-picker/picker': '2.11.4' },
             propMap: { id: 'nativeID' },
           },
           { override: true },
@@ -124,7 +145,10 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
             name: 'wx.setClipboardData',
             support: 'adapter',
             capabilities: ['device.clipboard'],
-            dependencies: { 'expo-clipboard': '~7.0.0' },
+            dependencies:
+              options.profile === 'expo'
+                ? { 'expo-clipboard': '~58.0.4' }
+                : { '@react-native-clipboard/clipboard': '1.17.2' },
             adapterTemplate: 'adapters/clipboard',
             helperCall: 'wxSetClipboardData',
           },
@@ -135,7 +159,10 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
             name: 'wx.getClipboardData',
             support: 'adapter',
             capabilities: ['device.clipboard'],
-            dependencies: { 'expo-clipboard': '~7.0.0' },
+            dependencies:
+              options.profile === 'expo'
+                ? { 'expo-clipboard': '~58.0.4' }
+                : { '@react-native-clipboard/clipboard': '1.17.2' },
             adapterTemplate: 'adapters/clipboard',
             helperCall: 'wxGetClipboardData',
           },
@@ -149,7 +176,10 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
             name: 'wx.getLocation',
             support: 'adapter',
             capabilities: ['location'],
-            dependencies: { 'expo-location': '~18.0.0' },
+            dependencies:
+              options.profile === 'expo'
+                ? { 'expo-location': '~58.0.24' }
+                : { '@react-native-community/geolocation': '3.4.0' },
             permissions: {
               ios: {
                 NSLocationWhenInUseUsageDescription:
@@ -171,7 +201,6 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
         const mediaPerms = {
           ios: {
             NSPhotoLibraryUsageDescription: 'Allow photo library access to pick images and media',
-            NSCameraUsageDescription: 'Allow camera access to capture photos and video',
           },
           android: [
             'android.permission.READ_MEDIA_IMAGES',
@@ -183,7 +212,10 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
             name: 'wx.chooseImage',
             support: 'adapter',
             capabilities: ['media.picker'],
-            dependencies: { 'expo-image-picker': '~16.0.0' },
+            dependencies:
+              options.profile === 'expo'
+                ? { 'expo-image-picker': '~58.0.10' }
+                : { 'react-native-image-picker': '8.3.0' },
             permissions: mediaPerms,
             adapterTemplate: 'adapters/media',
             helperCall: 'wxChooseImage',
@@ -195,7 +227,10 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
             name: 'wx.chooseMedia',
             support: 'adapter',
             capabilities: ['media.picker'],
-            dependencies: { 'expo-image-picker': '~16.0.0' },
+            dependencies:
+              options.profile === 'expo'
+                ? { 'expo-image-picker': '~58.0.10' }
+                : { 'react-native-image-picker': '8.3.0' },
             permissions: mediaPerms,
             adapterTemplate: 'adapters/media',
             helperCall: 'wxChooseMedia',
@@ -210,7 +245,7 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
             name: 'wx.getNetworkType',
             support: 'adapter',
             capabilities: ['device.network'],
-            dependencies: { '@react-native-community/netinfo': '^11.4.0' },
+            dependencies: { '@react-native-community/netinfo': '12.0.1' },
             adapterTemplate: 'adapters/network',
             helperCall: 'wxGetNetworkType',
           },
@@ -221,7 +256,7 @@ export function createReactNativeTier1Plugin(options: Tier1PluginOptions = {}): 
             name: 'wx.onNetworkStatusChange',
             support: 'adapter',
             capabilities: ['device.network'],
-            dependencies: { '@react-native-community/netinfo': '^11.4.0' },
+            dependencies: { '@react-native-community/netinfo': '12.0.1' },
             adapterTemplate: 'adapters/network',
             helperCall: 'wxOnNetworkStatusChange',
           },

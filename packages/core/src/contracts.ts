@@ -76,7 +76,8 @@ export interface CompileOptions {
   targets?: TargetBackend[];
   emitIR?: boolean;
   emitSourceMaps?: boolean;
-  tier1?: boolean;
+  capabilities?: Record<string, boolean | { provider: string }>;
+  cache?: StageCache;
   resolveAlias?: Record<string, string>;
   miniprogramRoot?: string;
   styles?: {
@@ -144,7 +145,29 @@ export interface CompilationManifest {
   manualTasks: string[];
 }
 
+export type CheckStatus = 'PASS' | 'FAIL' | 'NOT RUN';
+export interface MigrationTask {
+  id: string;
+  priority: 'critical' | 'high' | 'normal';
+  blocking: boolean;
+  message: string;
+  action: string;
+  sources: string[];
+  targets: string[];
+  affected: string[];
+}
+export interface MigrationReport {
+  diagnostics: readonly Diagnostic[];
+  tasks: MigrationTask[];
+  units: { name: string; kind: string; status: 'converted' | 'partial' | 'placeholder' }[];
+  checks: Record<string, CheckStatus>;
+  dependencies: Record<string, string>;
+  permissions: string[];
+  coverage: FeatureCoverage;
+  apiCapabilities: CompilationManifest['apiCapabilities'];
+}
 export interface CompileResult {
+  report: MigrationReport;
   status: 'success' | 'partial' | 'failed';
   files: GeneratedFile[];
   diagnostics: Diagnostic[];
@@ -184,6 +207,7 @@ export interface ApiRule {
   };
   adapterTemplate?: string;
   helperCall?: string;
+  importFrom?: string;
   note?: string;
 }
 
@@ -251,7 +275,18 @@ export interface TargetBackend {
   validateGeneratedFile?(file: GeneratedFile, ctx: CompilationContext): void;
 }
 
+export interface StageCache {
+  read(key: string): Promise<string | undefined>;
+  write(key: string, value: string): Promise<void>;
+}
+export interface DependencyRule {
+  source: string;
+  target: string;
+  version: string;
+  transformImport?: (specifier: string) => string;
+}
 export interface PluginApi {
+  registerDependency(rule: DependencyRule): void;
   registerTarget(backend: TargetBackend, opts?: OverrideOptions): void;
   registerComponent(rule: ComponentRule, opts?: OverrideOptions): void;
   registerStyleProperty(rule: StylePropertyRule): void;
@@ -263,5 +298,6 @@ export interface PluginApi {
 export interface CompilerPlugin {
   name: string;
   apiVersion: 2;
+  cacheKey?: string;
   setup(api: PluginApi): void;
 }

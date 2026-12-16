@@ -69,13 +69,52 @@ function loadRuntimeModules() {
     toWxmlText: (v: unknown) => string;
     assertArray: <T>(v: T[] | null | undefined, label?: string) => T[];
     toWxmlEntries: (v: unknown) => Array<[unknown, string | number]>;
-    createWxmlEvent: (type: string, detail: unknown, dataset: unknown, id?: string) => unknown;
+    createWxmlEvent: (
+      type: string,
+      detail: unknown,
+      dataset: unknown,
+      id?: string,
+      native?: object,
+    ) => unknown;
   };
 
-  return { pathMod, stateMod, wxmlMod };
+  return { pathMod, stateMod, wxmlMod, compile };
 }
 
 describe('@weapp-convertor/runtime templates', () => {
+  it('maps changed touches independently from active contacts', () => {
+    const { wxmlMod } = loadRuntimeModules();
+    const e = wxmlMod.createWxmlEvent('touchend', {}, { row: 3 }, 'item', {
+      timestamp: 91,
+      touches: [],
+      changedTouches: [{ identifier: '1', pageX: 17, pageY: 5 }],
+    });
+    expect(e).toMatchObject({
+      timeStamp: 91,
+      touches: [],
+      changedTouches: [{ identifier: 1, clientX: 17, clientY: 5 }],
+      currentTarget: { dataset: { row: 3 }, id: 'item' },
+    });
+  });
+  it('exports an animation with cumulative step times and consumes the pending frames', () => {
+    const { compile } = loadRuntimeModules();
+    interface Builder {
+      opacity(n: number): Builder;
+      step(overrides?: object): Builder;
+      export(): object;
+    }
+    const { wxCreateAnimation } = compile(getRuntimeTemplate('adapters/animation').content, {}) as {
+      wxCreateAnimation(options: object): Builder;
+    };
+    const animation = wxCreateAnimation({ duration: 100 });
+    animation.opacity(0).step().opacity(1).step({ duration: 300 });
+    expect(animation.export()).toMatchObject({
+      animationDuration: 400,
+      animationName: { '25%': { opacity: 0 }, '100%': { opacity: 1 } },
+    });
+    expect(animation.export()).toMatchObject({ animationDuration: 0, animationName: {} });
+  });
+
   it('supports nested paths, synchronous read, immutable snapshots, and FIFO commit callbacks', () => {
     const { stateMod } = loadRuntimeModules();
     const store = stateMod.createInstanceStore({
@@ -229,4 +268,95 @@ describe('@weapp-convertor/runtime templates', () => {
     expect(store.read().synced).toBe(40);
     expect(notified).toBe(1);
   });
+});
+
+it('passes the subtree to wildcard observers and observes replacement of parent data', () => {
+  const { stateMod } = loadRuntimeModules();
+  const seen: unknown[] = [];
+  const store = stateMod.createInstanceStore({ user: { name: 'old' } }, [
+    { targets: ['user.**', 'user.name'], wildcard: true, handler: (...args) => seen.push(args) },
+    { targets: ['user.name'], wildcard: false, handler: (val) => seen.push(val) },
+  ]);
+  store.patch({ user: { name: 'next' } });
+  store.patch({ 'user.name': 'last' });
+  expect(seen).toEqual([[{ name: 'next' }, 'next'], 'next', [{ name: 'last' }, 'last'], 'last']);
+});
+
+it('preserves string values that resemble JSON when using synchronous storage', () => {
+  const { compile } = loadRuntimeModules();
+  class MMKV {
+    data = new Map<string, string>();
+    set(key: string, val: string) {
+      this.data.set(key, val);
+    }
+    getString(key: string) {
+      return this.data.get(key);
+    }
+  }
+  const storage = compile(getRuntimeTemplate('adapters/storage-sync').content, {
+    'react-native-mmkv': { MMKV },
+  }) as {
+    wxSetStorageSync(key: string, value: unknown): void;
+    wxGetStorageSync(key: string): unknown;
+  };
+  for (const value of ['123', 'null', 'true', '{"x":1}', { x: 1 }, 123]) {
+    storage.wxSetStorageSync('k', value);
+    expect(storage.wxGetStorageSync('k')).toEqual(value);
+  }
+});
+
+it('uses native transfer events, reports real file paths and rejects paths outside app storage', async () => {
+  const { compile } = loadRuntimeModules();
+  let called = 0;
+  const adapter = compile(getRuntimeTemplate('adapters/transfer').content, {
+    'expo-file-system/legacy': {
+      documentDirectory: 'file:///data/',
+      cacheDirectory: 'file:///cache/',
+      createDownloadResumable(
+        _url: string,
+        path: string,
+        _opts: unknown,
+        progress: (o: object) => void,
+      ) {
+        called++;
+        return {
+          async downloadAsync() {
+            await Promise.resolve();
+            progress({ totalBytesWritten: 8, totalBytesExpectedToWrite: 10 });
+            return { uri: path, status: 200, headers: {} };
+          },
+          async cancelAsync() {},
+        };
+      },
+    },
+  }) as {
+    wxDownloadFile(options: object): {
+      abort(): void;
+      onProgressUpdate(cb: (p: { progress: number }) => void): void;
+    };
+  };
+  const events: number[] = [];
+  function download(filePath: string, abort = false) {
+    return new Promise((resolve) => {
+      const task = adapter.wxDownloadFile({
+        url: 'https://example.com/file',
+        filePath,
+        complete: resolve,
+      });
+      task.onProgressUpdate((p) => events.push(p.progress));
+      if (abort) task.abort();
+    });
+  }
+  expect(await download('file:///data/../private')).toMatchObject({
+    errMsg: expect.stringContaining('app-private'),
+  });
+  expect(await download('file:///data/test')).toMatchObject({
+    statusCode: 200,
+    filePath: 'file:///data/test',
+  });
+  expect(events).toEqual([80]);
+  expect(await download('file:///cache/test', true)).toMatchObject({
+    errMsg: 'downloadFile:fail abort',
+  });
+  expect(called).toBe(2);
 });

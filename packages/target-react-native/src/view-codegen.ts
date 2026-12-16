@@ -1,3 +1,4 @@
+import { parse } from '@babel/parser';
 import _generate from '@babel/generator';
 import * as t from '@babel/types';
 import {
@@ -291,13 +292,46 @@ function inlineStyleDeclToAst(
   let valExpr: t.Expression | null = null;
   if (decl.value.kind === 'number') {
     if (decl.value.unit === 'rpx') {
-      const refWidth = ctx.options.fixedWidth ?? 375;
-      valExpr = t.numericLiteral(
-        Number(((decl.value.value * refWidth) / ctx.options.designWidth).toFixed(2)),
-      );
+      valExpr =
+        ctx.options.rpxMode === 'fixed'
+          ? t.numericLiteral(
+              Number(
+                ((decl.value.value * ctx.options.fixedWidth!) / ctx.options.designWidth).toFixed(2),
+              ),
+            )
+          : t.binaryExpression(
+              '/',
+              t.binaryExpression(
+                '*',
+                t.numericLiteral(decl.value.value),
+                t.identifier('layoutWidth'),
+              ),
+              t.numericLiteral(ctx.options.designWidth),
+            );
     } else {
       valExpr = t.numericLiteral(decl.value.value);
     }
+  } else if (decl.value.kind === 'length') {
+    const { px, rpx, vw, vh } = decl.value;
+    if (vh) {
+      ctx.addDiagnostic({
+        span: decl.span,
+        feature: 'style.inline',
+        code: DiagnosticCodes.UNSUPPORTED_STYLE_UNIT_OR_PROP,
+        severity: 'error',
+        blocking: true,
+        message: 'Move viewport height calculations to the stylesheet',
+      });
+      return null;
+    }
+    const width = t.identifier('layoutWidth');
+    valExpr = t.binaryExpression(
+      '+',
+      t.numericLiteral(px),
+      t.binaryExpression('*', width, t.numericLiteral(rpx / ctx.options.designWidth + vw / 100)),
+    );
+  } else if (decl.value.kind === 'unsupported' && decl.property === 'transform') {
+    valExpr = t.valueToNode(JSON.parse(decl.value.raw));
   } else if (decl.value.kind === 'percent') {
     valExpr = t.stringLiteral(`${decl.value.value}%`);
   } else if (decl.value.kind === 'string') {
@@ -305,6 +339,42 @@ function inlineStyleDeclToAst(
   }
   if (!valExpr) return null;
   return t.objectProperty(t.identifier(decl.property), valExpr);
+}
+
+function dragBinding(node: Extract<UiNode, { kind: 'element' }>, component: ComponentIR) {
+  const event = node.events.find((e) => e.name === 'touchmove' && e.mode === 'bind' && !e.capture);
+  const method = component.script?.methods.find((m) => m.name === event?.handler);
+  const style = node.attrs.find((a) => a.name === 'style')?.value;
+  if (
+    !method ||
+    method.async ||
+    method.body.length !== 1 ||
+    method.params.length !== 1 ||
+    style?.kind !== 'interpolated' ||
+    style.parts.length !== 5
+  )
+    return;
+  const [start, x, middle, y, end] = style.parts;
+  if (
+    start?.kind !== 'literal' ||
+    !/^transform:\s*translate\($/.test(start.value) ||
+    middle?.kind !== 'literal' ||
+    !/^px,\s*$/.test(middle.value) ||
+    end?.kind !== 'literal' ||
+    !/^px\);?$/.test(end.value)
+  )
+    return;
+  if (
+    x?.kind !== 'expression' ||
+    y?.kind !== 'expression' ||
+    !t.isIdentifier(x.value.ast) ||
+    !t.isIdentifier(y.value.ast)
+  )
+    return;
+  const [param] = method.paramNames;
+  const expected = `this.setData({${x.value.ast.name}:${param}.touches[0].clientX,${y.value.ast.name}:${param}.touches[0].clientY});`;
+  if (generate(method.body[0]!, { compact: true, comments: false }).code !== expected) return;
+  return { positionX: x.value, positionY: y.value };
 }
 
 export interface ViewCodegenOptions {
@@ -320,7 +390,7 @@ export interface ViewCodegenOptions {
   ctx: CompilationContext;
   runtimeRelDir: string;
   wxsImports: ReadonlyMap<string, string>;
-  assetImports: ReadonlyMap<string, string>;
+  outDir: string;
 }
 
 export interface ViewCodegenResult {
@@ -371,6 +441,10 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     handlerParamCount.set(m.name, m.paramNames.length);
   }
 
+  const expandingTemplates = new Set<string>();
+  const templateBodies = new Map<string, { name: string; body: t.Expression }>();
+  let templateIndex = 0;
+  let dynamicRegistry = false;
   const hasSlots = component.contract.slots.length > 0;
 
   function renderSegmentsToJsxChildren(
@@ -380,7 +454,11 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     const children: Array<t.JSXText | t.JSXExpressionContainer> = [];
     for (const part of parts) {
       if (part.kind === 'literal') {
-        children.push(t.jsxText(part.value));
+        children.push(
+          /[<>{}&\n]/.test(part.value)
+            ? t.jsxExpressionContainer(t.stringLiteral(part.value))
+            : t.jsxText(part.value),
+        );
       } else {
         const tsExpr = exprToTsAst(part.value, boundLocals, wxsModules);
         if (isSimpleKnownPrimitiveExpr(part.value, primitiveFields, boundLocals)) {
@@ -597,8 +675,8 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
             t.jsxExpressionContainer(
               t.optionalMemberExpression(
                 t.identifier('slots'),
-                t.identifier(node.name),
-                false,
+                t.stringLiteral(node.name),
+                true,
                 true,
               ),
             ),
@@ -608,53 +686,81 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       }
 
       case 'template-call': {
-        const defBody = opts.templatesMap?.get(node.name);
-        if (!defBody) {
+        const definitions = opts.templatesMap ?? new Map<string, UiNode[]>();
+        const candidates = node.selector ? [...definitions.keys()] : [node.name];
+        const selected: string[] = [];
+        for (const key of candidates) {
+          if (expandingTemplates.has(key)) {
+            if (node.selector) continue;
+            ctx.addDiagnostic({
+              code: DiagnosticCodes.CIRCULAR_DEPENDENCY,
+              severity: 'error',
+              blocking: true,
+              message: 'Recursive template call: ' + key,
+              span: node.span,
+              feature: 'template.call',
+            });
+            return [];
+          }
+          const nodes = definitions.get(key);
+          if (!nodes) continue;
+          if (!templateBodies.has(key)) {
+            expandingTemplates.add(key);
+            const name = 'Template' + toPascalCase(key) + templateIndex++;
+            const body = wrapSingleOrFragment(
+              convertNodesToJsxList(nodes, new Set(), insideTextContext),
+            );
+            templateBodies.set(key, { name, body });
+            expandingTemplates.delete(key);
+          }
+          selected.push(templateBodies.get(key)!.name);
+        }
+        if (!selected.length || (node.selector && expandingTemplates.size)) {
           ctx.addDiagnostic({
-            code: DiagnosticCodes.UNRESOLVED_IMPORT,
+            code: 'MP5001',
             severity: 'error',
-            message: `Template definition "${node.name}" not found`,
+            blocking: true,
+            message: 'Missing or recursive dynamic template ' + node.name,
             span: node.span,
             feature: 'template.call',
-            blocking: true,
           });
           return [];
         }
-        if (node.data) {
-          const dataExpr = exprToTsAst(node.data, boundLocals, wxsModules);
-          // Bind template data keys into an isolated inline scope so {{foo}} resolves to template data
-          const tplScope = new Set(boundLocals);
-          if (t.isObjectExpression(dataExpr)) {
-            const localBindings: t.VariableDeclarator[] = [];
-            for (const prop of dataExpr.properties) {
-              if (
-                t.isObjectProperty(prop) &&
-                !prop.computed &&
-                t.isIdentifier(prop.key) &&
-                t.isExpression(prop.value)
-              ) {
-                tplScope.add(prop.key.name);
-                localBindings.push(t.variableDeclarator(t.identifier(prop.key.name), prop.value));
-              }
-            }
-            if (localBindings.length > 0) {
-              const bodyNodes = convertNodesToJsxList(defBody, tplScope, insideTextContext);
-              const wrappedBody = wrapSingleOrFragment(bodyNodes);
-              const iife = t.callExpression(
-                t.arrowFunctionExpression(
-                  [],
-                  t.blockStatement([
-                    t.variableDeclaration('const', localBindings),
-                    t.returnStatement(wrappedBody),
-                  ]),
-                ),
-                [],
-              );
-              return [t.jsxExpressionContainer(iife)];
-            }
-          }
-        }
-        return convertNodesToJsxList(defBody, boundLocals, insideTextContext);
+        const props = [
+          'handlers',
+          'styles',
+          'layoutWidth',
+          ...(externalClassSet.size ? ['externalStyles'] : []),
+          ...(hasSlots ? ['children'] : []),
+          ...(component.contract.slots.some((s) => s !== 'default') ? ['slots'] : []),
+        ];
+        const attrs = props.map((name) =>
+          t.jsxAttribute(t.jsxIdentifier(name), t.jsxExpressionContainer(t.identifier(name))),
+        );
+        attrs.push(
+          t.jsxAttribute(
+            t.jsxIdentifier('data'),
+            t.jsxExpressionContainer(
+              node.data ? exprToTsAst(node.data, boundLocals, wxsModules) : t.identifier('data'),
+            ),
+          ),
+        );
+        const element = (name: string) =>
+          t.jsxElement(t.jsxOpeningElement(t.jsxIdentifier(name), attrs, true), null, []);
+        if (!node.selector) return [element(selected[0]!)];
+        dynamicRegistry = true;
+        const lookup = t.callExpression(t.identifier('lookupTemplate'), [
+          exprToTsAst(node.selector, boundLocals, wxsModules),
+        ]);
+        const render = t.arrowFunctionExpression(
+          [t.identifier('SelectedTemplate')],
+          t.conditionalExpression(
+            t.identifier('SelectedTemplate'),
+            element('SelectedTemplate'),
+            t.nullLiteral(),
+          ),
+        );
+        return [t.jsxExpressionContainer(t.callExpression(render, [lookup]))];
       }
 
       case 'template-def':
@@ -705,18 +811,23 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     // Check custom component from usingComponents
     const customTarget =
       component.config.usingComponents[node.tag] ?? component.config.usingComponents[tagLower];
+    const fallback = component.config.componentFallbacks?.[node.tag];
     let rule: ComponentRule | undefined =
       opts.pluginComponentRules?.get(node.tag) ??
       opts.customComponentRules?.get(node.tag) ??
-      BUILTIN_COMPONENT_RULES[tagLower];
+      (fallback ? BUILTIN_COMPONENT_RULES[fallback] : undefined) ??
+      (Object.hasOwn(BUILTIN_COMPONENT_RULES, tagLower)
+        ? BUILTIN_COMPONENT_RULES[tagLower]
+        : undefined);
 
     if (customTarget && !rule) {
-      const compName = toPascalCase(customTarget);
-      const fromDir = component.source.includes('/')
-        ? `src/generated/${component.kind === 'page' ? 'screens' : 'components'}/${pascal}`
-        : `src/generated/components/${pascal}`;
-      const targetDir = `src/generated/components/${compName}`;
-      const rel = relativePosix(fromDir, targetDir);
+      const compName =
+        fallback === '__custom__' ? toPascalCase(node.tag) : toPascalCase(customTarget);
+      const targetDir =
+        fallback === '__custom__'
+          ? 'src/custom/components/' + compName
+          : `src/generated/components/${compName}`;
+      const rel = relativePosix(opts.outDir, targetDir);
       const importPath = rel.startsWith('.') ? rel : `./${rel}`;
       usedCustomImports.set(compName, importPath);
       rule = {
@@ -758,13 +869,13 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
 
     const isStubbedBuiltin =
       Boolean(customTarget) &&
-      Boolean(opts.pluginComponentRules?.get(node.tag)) &&
+      Boolean(fallback || opts.pluginComponentRules?.get(node.tag)) &&
       rule.importFrom === 'react-native';
 
     // View (or stubbed View) with tap/longpress event upgrades to Pressable
     let rnTag = rule.rnComponent;
     const hasTap = node.events.some((e) => e.name === 'tap' || e.name === 'longpress');
-    if ((tagLower === 'view' || (isStubbedBuiltin && rnTag === 'View')) && hasTap) {
+    if (rnTag === 'View' && rule.importFrom === 'react-native' && hasTap) {
       rnTag = 'Pressable';
     }
     if (rule.dependencies) {
@@ -779,13 +890,35 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       const set = usedRuntimeModuleImports.get(tplId) ?? new Set<string>();
       set.add(rnTag);
       usedRuntimeModuleImports.set(tplId, set);
-    } else if (rule.importFrom && !customTarget) {
+    } else if (rule.importFrom && !usedCustomImports.has(rnTag)) {
       const set = usedPackageNamedImports.get(rule.importFrom) ?? new Set<string>();
       set.add(rnTag);
       usedPackageNamedImports.set(rule.importFrom, set);
     }
 
     const jsxAttrs: t.JSXAttribute[] = [];
+    const drag =
+      rnTag === 'View' &&
+      ctx.options.capabilities?.gestures !== false &&
+      ctx.options.capabilities?.motion !== false
+        ? dragBinding(node, component)
+        : undefined;
+    if (drag) {
+      rnTag = 'DragView';
+      usedRuntimeModuleImports.set('components/drag', new Set(['DragView']));
+      Object.assign(usedComponentDependencies, {
+        'react-native-gesture-handler': '~3.3.0',
+        'react-native-reanimated': '4.7.1',
+        'react-native-worklets': '0.13.0',
+      });
+      for (const [name, expr] of Object.entries(drag))
+        jsxAttrs.push(
+          t.jsxAttribute(
+            t.jsxIdentifier(name),
+            t.jsxExpressionContainer(exprToTsAst(expr, boundLocals, wxsModules)),
+          ),
+        );
+    }
     const datasetEntries: t.ObjectProperty[] = [];
     const inlineStyleProps: t.ObjectProperty[] = [];
     const conditionalClassStyleExprs: t.Expression[] = [];
@@ -797,10 +930,63 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     }> = [];
     let idExpr: t.Expression | undefined;
     let hiddenExpr: t.Expression | undefined;
+    let animation: t.Expression | undefined;
     let dynamicClassAttr: AttributeIR | undefined;
-    let disabledAttr: AttributeIR | undefined;
 
     for (const attr of node.attrs) {
+      if (attr.name === 'slot') continue;
+      if (attr.name === 'animation') {
+        if (
+          attr.value.kind === 'expression' &&
+          ['View', 'Image', 'Text'].includes(rnTag) &&
+          ctx.options.capabilities?.motion !== false
+        ) {
+          usedRuntimeModuleImports.set('adapters/animation', new Set(['animationStyle']));
+          animation = t.callExpression(t.identifier('animationStyle'), [
+            attrValueToTsExpr(attr, boundLocals, wxsModules),
+          ]);
+        } else
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.UNSUPPORTED_ATTRIBUTE,
+            severity: 'error',
+            feature: 'attr.animation',
+            span: attr.span,
+            blocking: true,
+            message: 'Animation requires a bound animation object on View, Text or Image',
+          });
+        continue;
+      }
+      if (tagLower === 'navigator' && attr.name === 'url') {
+        if (hasTap) {
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.UNSUPPORTED_ATTRIBUTE,
+            severity: 'warning',
+            blocking: false,
+            feature: 'navigator.url',
+            message: 'Combine the navigator URL with the explicit tap handler manually',
+            span: attr.span,
+          });
+          continue;
+        }
+        const names = usedRuntimeModuleImports.get('adapters/navigation') ?? new Set<string>();
+        names.add('wxNavigateTo');
+        usedRuntimeModuleImports.set('adapters/navigation', names);
+        const url = attrValueToTsExpr(attr, boundLocals, wxsModules);
+        jsxAttrs.push(
+          t.jsxAttribute(
+            t.jsxIdentifier('onPress'),
+            t.jsxExpressionContainer(
+              t.arrowFunctionExpression(
+                [],
+                t.callExpression(t.identifier('wxNavigateTo'), [
+                  t.objectExpression([t.objectProperty(t.identifier('url'), url)]),
+                ]),
+              ),
+            ),
+          ),
+        );
+        continue;
+      }
       if (attr.name === 'class') {
         if (attr.value.kind !== 'literal') {
           dynamicClassAttr = attr;
@@ -840,6 +1026,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         continue;
       }
       if (attr.name === 'style') {
+        if (drag) continue;
         if (attr.value.kind === 'literal') {
           const decls = parseInlineStyleDeclarations(String(attr.value.value), attr.span, ctx);
           const filtered =
@@ -968,11 +1155,11 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         const prefix = attr.name.split(':')[0]!;
         ctx.addDiagnostic({
           code: DiagnosticCodes.UNSUPPORTED_ATTRIBUTE,
-          severity: 'warning',
+          severity: prefix === 'worklet' ? 'error' : 'warning',
           message: `WXML attribute prefix "${prefix}:" ("${attr.name}") has no automatic React Native equivalent`,
           span: attr.span,
           feature: `attr.${prefix}`,
-          blocking: false,
+          blocking: prefix === 'worklet',
         });
         continue;
       }
@@ -981,12 +1168,8 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         idExpr = attrValueToTsExpr(attr, boundLocals, wxsModules);
       }
 
-      if (attr.name === 'disabled') {
-        disabledAttr = attr;
-      }
-
       // Special attribute mappings per built-in component
-      if (tagLower === 'image' && attr.name === 'src') {
+      if ((tagLower === 'image' || tagLower === 'cover-image') && attr.name === 'src') {
         if (attr.value.kind === 'literal') {
           const rawSrc = String(attr.value.value);
           if (/^https?:\/\//i.test(rawSrc)) {
@@ -1011,9 +1194,9 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
               ),
             );
           } else {
-            const resolvedAsset = ctx.resolvePath(component.source, rawSrc, true);
+            const resolvedAsset = ctx.resolvePath(attr.span.file, rawSrc, true);
             usedAssets.add(resolvedAsset);
-            const mappedRel = opts.assetImports.get(resolvedAsset) ?? rawSrc;
+            const mappedRel = relativePosix(opts.outDir, 'src/generated/assets/' + resolvedAsset);
             jsxAttrs.push(
               t.jsxAttribute(
                 t.jsxIdentifier('source'),
@@ -1050,7 +1233,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         continue;
       }
 
-      if (tagLower === 'image' && attr.name === 'mode') {
+      if ((tagLower === 'image' || tagLower === 'cover-image') && attr.name === 'mode') {
         if (attr.value.kind === 'literal') {
           const mappedMode = IMAGE_MODE_MAP[String(attr.value.value)] ?? 'cover';
           jsxAttrs.push(t.jsxAttribute(t.jsxIdentifier('resizeMode'), t.stringLiteral(mappedMode)));
@@ -1059,7 +1242,10 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       }
 
       if ((tagLower === 'input' || tagLower === 'textarea') && attr.name === 'disabled') {
-        const expr = attrValueToTsExpr(attr, boundLocals, wxsModules);
+        const expr =
+          attr.value.kind === 'literal'
+            ? t.booleanLiteral(attr.value.value !== 'false' && attr.value.value !== false)
+            : attrValueToTsExpr(attr, boundLocals, wxsModules);
         const negated = t.isBooleanLiteral(expr)
           ? t.booleanLiteral(!expr.value)
           : t.unaryExpression('!', expr);
@@ -1077,7 +1263,15 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       const mappedProp = rule.propMap?.[attr.name];
       if (mappedProp) {
         if (attr.value.kind === 'literal' && typeof attr.value.value === 'string') {
-          // Handle disabled="false" safely!
+          if (mappedProp === 'maxLength' && /^\d+$/.test(attr.value.value)) {
+            jsxAttrs.push(
+              t.jsxAttribute(
+                t.jsxIdentifier(mappedProp),
+                t.jsxExpressionContainer(t.numericLiteral(Number(attr.value.value))),
+              ),
+            );
+            continue;
+          }
           if (
             mappedProp === 'disabled' ||
             mappedProp === 'selectable' ||
@@ -1205,29 +1399,86 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     // Build style prop from cascade buckets + dynamic class + hidden
     const styleExprs: t.Expression[] = [];
     const bucketKeys = nodeStyleKeys.get(node.id) ?? [];
+    let animated = false;
     for (const key of bucketKeys) {
-      styleExprs.push(t.memberExpression(t.identifier('styles'), t.identifier(key)));
-    }
-    if (dynamicClassAttr) {
-      if (dynamicClassAttr.value.kind === 'expression') {
-        const clsExpr = exprToTsAst(dynamicClassAttr.value.value, boundLocals, wxsModules);
-        // Safe conditional lookup into styles if string literal candidates exist in buckets
-        if (
-          t.isConditionalExpression(clsExpr) &&
-          t.isStringLiteral(clsExpr.consequent) &&
-          t.isStringLiteral(clsExpr.alternate)
-        ) {
-          const keyA = sanitizeIdentifier(clsExpr.consequent.value, 'style');
-          const keyB = sanitizeIdentifier(clsExpr.alternate.value, 'style');
-          const exprA = styleBuckets.has(keyA)
-            ? t.memberExpression(t.identifier('styles'), t.identifier(keyA))
-            : t.identifier('undefined');
-          const exprB = styleBuckets.has(keyB)
-            ? t.memberExpression(t.identifier('styles'), t.identifier(keyB))
-            : t.identifier('undefined');
-          styleExprs.push(t.conditionalExpression(clsExpr.test, exprA, exprB));
-        }
+      const bucket = styleBuckets.get(key)!;
+      const gate = bucket.condition;
+      let condition: t.Expression | undefined;
+      if (gate?.media) {
+        const threshold = Number(gate.media.match(/[\d.]+/)![0]);
+        condition = t.binaryExpression(
+          gate.media.includes('min-') ? '>=' : '<=',
+          t.identifier('layoutWidth'),
+          t.numericLiteral(threshold),
+        );
       }
+      if (dynamicClassAttr)
+        for (const name of gate?.classes ?? []) {
+          const value = attrValueToTsExpr(dynamicClassAttr, boundLocals, wxsModules);
+          const words = t.callExpression(
+            t.memberExpression(
+              t.callExpression(t.identifier('String'), [value]),
+              t.identifier('split'),
+            ),
+            [t.regExpLiteral('\\s+')],
+          );
+          const test = t.callExpression(t.memberExpression(words, t.identifier('includes')), [
+            t.stringLiteral(name),
+          ]);
+          condition = condition ? t.logicalExpression('&&', condition, test) : test;
+        }
+      const push = (expr: t.Expression) =>
+        styleExprs.push(
+          condition ? t.conditionalExpression(condition, expr, t.identifier('undefined')) : expr,
+        );
+      const declarations = Object.values(bucket.declarations);
+      if (declarations.some((d) => d.value.kind !== 'motion'))
+        push(t.memberExpression(t.identifier('styles'), t.identifier(key)));
+      for (const { value, span } of declarations) {
+        if (value.kind !== 'motion') continue;
+        if (
+          !['View', 'Image', 'Text'].includes(rnTag) ||
+          ctx.options.capabilities?.motion === false
+        ) {
+          ctx.addDiagnostic({
+            span,
+            feature: 'style.motion',
+            code: DiagnosticCodes.UNSUPPORTED_STYLE_UNIT_OR_PROP,
+            severity: 'error',
+            blocking: true,
+            message: 'Animation requires an enabled Reanimated View, Image or Text',
+          });
+          continue;
+        }
+        animated = true;
+        push(
+          t.valueToNode(
+            value.frames
+              ? {
+                  animationName: value.frames,
+                  animationDuration: value.duration,
+                  animationTimingFunction: value.timing,
+                  animationIterationCount: value.iterations,
+                }
+              : {
+                  transitionProperty: value.target,
+                  transitionDuration: value.duration,
+                  transitionTimingFunction: value.timing,
+                },
+          ),
+        );
+      }
+    }
+    if (animation) {
+      animated = true;
+      styleExprs.push(animation);
+    }
+    if (animated) {
+      usedCustomImports.set('Animated', 'react-native-reanimated');
+      Object.assign(usedComponentDependencies, {
+        'react-native-reanimated': '4.7.1',
+        'react-native-worklets': '0.13.0',
+      });
     }
     styleExprs.push(...conditionalClassStyleExprs, ...externalClassExprs);
     if (inlineStyleProps.length > 0) {
@@ -1259,8 +1510,19 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     // Events (and model:* two-way sync)
     const modelHandledEvents = new Set<string>();
     for (const ev of node.events) {
+      if (ev.worklet && !drag) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.UNSUPPORTED_ATTRIBUTE,
+          feature: 'attr.worklet',
+          span: ev.span,
+          blocking: true,
+          severity: 'error',
+          message: 'Cannot safely lower this worklet. Review the JS callback.',
+        });
+      }
       const rnEvent =
-        customTarget && !isStubbedBuiltin ? `on${toPascalCase(ev.name)}` : rule.eventMap?.[ev.name];
+        rule.eventMap?.[ev.name] ??
+        (customTarget && !isStubbedBuiltin ? `on${toPascalCase(ev.name)}` : undefined);
       if (!rnEvent) {
         ctx.addDiagnostic({
           code: DiagnosticCodes.UNSUPPORTED_TEMPLATE_SYNTAX,
@@ -1296,7 +1558,34 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           ev.name === 'change');
 
       let eventExpr: t.Expression;
-      if (!needsWxmlEvent && !matchingModel) {
+      if (ev.name.startsWith('touch') && paramCount > 0 && !customTarget) {
+        usedRuntimeWxmlHelpers.add('createWxmlEvent');
+        const native = t.memberExpression(t.identifier('event'), t.identifier('nativeEvent'));
+        const args = [
+          t.stringLiteral(ev.name),
+          t.objectExpression([]),
+          t.objectExpression(datasetEntries),
+          idExpr ?? t.identifier('undefined'),
+          native,
+        ];
+        const call = t.callExpression(handlerMember, [
+          t.callExpression(t.identifier('createWxmlEvent'), args),
+        ]);
+        eventExpr = t.arrowFunctionExpression(
+          [t.identifier('event')],
+          ev.mode === 'catch'
+            ? t.blockStatement([
+                t.expressionStatement(
+                  t.callExpression(
+                    t.memberExpression(t.identifier('event'), t.identifier('stopPropagation')),
+                    [],
+                  ),
+                ),
+                t.expressionStatement(call),
+              ])
+            : call,
+        );
+      } else if (!needsWxmlEvent && !matchingModel) {
         eventExpr = handlerMember;
       } else if (matchingModel) {
         const valId = t.identifier('value');
@@ -1321,7 +1610,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           usedRuntimeWxmlHelpers.add('createWxmlEvent');
           const datasetObj = t.objectExpression(datasetEntries);
           const detailObj =
-            ev.name === 'input' || ev.name === 'change'
+            ev.name === 'input' || ev.name === 'change' || ev.name === 'changing'
               ? t.objectExpression([t.objectProperty(t.identifier('value'), t.identifier('value'))])
               : t.objectExpression([]);
           const callArgs: t.Expression[] = [t.stringLiteral(ev.name), detailObj, datasetObj];
@@ -1335,12 +1624,29 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           userCallStmt = t.expressionStatement(t.callExpression(handlerMember, []));
         }
         eventExpr = t.arrowFunctionExpression([valId], t.blockStatement([modelCall, userCallStmt]));
-      } else if (paramCount === 0 && (ev.name === 'input' || ev.name === 'change')) {
+      } else if (customTarget && !isStubbedBuiltin && paramCount > 0) {
+        usedRuntimeWxmlHelpers.add('createWxmlEvent');
+        const args: t.Expression[] = [
+          t.stringLiteral(ev.name),
+          t.identifier('detail'),
+          t.objectExpression(datasetEntries),
+        ];
+        if (idExpr) args.push(idExpr);
+        eventExpr = t.arrowFunctionExpression(
+          [t.identifier('detail')],
+          t.callExpression(handlerMember, [
+            t.callExpression(t.identifier('createWxmlEvent'), args),
+          ]),
+        );
+      } else if (
+        paramCount === 0 &&
+        (ev.name === 'input' || ev.name === 'change' || ev.name === 'changing')
+      ) {
         eventExpr = t.arrowFunctionExpression([], t.callExpression(handlerMember, []));
       } else {
         usedRuntimeWxmlHelpers.add('createWxmlEvent');
         const datasetObj = t.objectExpression(datasetEntries);
-        if (ev.name === 'input' || ev.name === 'change') {
+        if (ev.name === 'input' || ev.name === 'change' || ev.name === 'changing') {
           const valId = t.identifier('value');
           const detailObj = t.objectExpression([t.objectProperty(t.identifier('value'), valId)]);
           const callArgs: t.Expression[] = [t.stringLiteral(ev.name), detailObj, datasetObj];
@@ -1367,8 +1673,6 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         }
       }
 
-      // If disabled and has tap, React Native Pressable already respects disabled prop
-      void disabledAttr;
       jsxAttrs.push(t.jsxAttribute(t.jsxIdentifier(rnEvent), t.jsxExpressionContainer(eventExpr)));
     }
 
@@ -1397,7 +1701,52 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
 
     const isTextElement = rnTag === 'Text';
     const childTextContext = isTextElement || Boolean(rule.wrapChildrenInText) || parentTextContext;
-    let children = convertNodesToJsxList(node.children, boundLocals, childTextContext);
+    const named = new Map<string, UiNode[]>();
+    function assignedSlot(child: UiNode): string | undefined {
+      if (child.kind === 'element') {
+        const value = child.attrs.find((a) => a.name === 'slot')?.value;
+        if (value?.kind === 'literal') return String(value.value);
+      }
+      if (child.kind === 'for' || child.kind === 'fragment')
+        return (child.kind === 'for' ? child.body : child.children)?.length === 1
+          ? assignedSlot((child.kind === 'for' ? child.body : child.children)[0]!)
+          : undefined;
+      if (child.kind === 'if') {
+        const names = child.branches.map((b) =>
+          b.body.length === 1 ? assignedSlot(b.body[0]!) : undefined,
+        );
+        if (new Set(names).size === 1) return names[0];
+      }
+      return undefined;
+    }
+    const ordinary = customTarget
+      ? node.children.filter((child) => {
+          const name = assignedSlot(child);
+          if (!name) return true;
+          const list = named.get(name) ?? [];
+          list.push(child);
+          named.set(name, list);
+          return false;
+        })
+      : node.children;
+    if (named.size) {
+      jsxAttrs.push(
+        t.jsxAttribute(
+          t.jsxIdentifier('slots'),
+          t.jsxExpressionContainer(
+            t.objectExpression(
+              [...named].map(([name, nodes]) =>
+                t.objectProperty(
+                  t.stringLiteral(name),
+                  wrapSingleOrFragment(convertNodesToJsxList(nodes, boundLocals, false)),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    let children = convertNodesToJsxList(ordinary, boundLocals, childTextContext);
 
     if (rule.wrapChildrenInText && children.length > 0) {
       usedRnImports.add('Text');
@@ -1425,10 +1774,33 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       }
     }
 
+    if (rnTag === 'Image' && hasTap) {
+      usedRnImports.add('Pressable');
+      const presses = jsxAttrs.filter(
+        (attr) => attr.name.name === 'onPress' || attr.name.name === 'onLongPress',
+      );
+      const image = t.jsxElement(
+        t.jsxOpeningElement(
+          t.jsxIdentifier('Image'),
+          jsxAttrs.filter((attr) => !presses.includes(attr)),
+          true,
+        ),
+        null,
+        [],
+      );
+      return t.jsxElement(
+        t.jsxOpeningElement(t.jsxIdentifier('Pressable'), presses, false),
+        t.jsxClosingElement(t.jsxIdentifier('Pressable')),
+        [image],
+      );
+    }
     const selfClosing = children.length === 0;
+    const jsxName = animated
+      ? t.jsxMemberExpression(t.jsxIdentifier('Animated'), t.jsxIdentifier(rnTag))
+      : t.jsxIdentifier(rnTag);
     return t.jsxElement(
-      t.jsxOpeningElement(t.jsxIdentifier(rnTag), jsxAttrs, selfClosing),
-      selfClosing ? null : t.jsxClosingElement(t.jsxIdentifier(rnTag)),
+      t.jsxOpeningElement(jsxName, jsxAttrs, selfClosing),
+      selfClosing ? null : t.jsxClosingElement(jsxName),
       children,
     );
   }
@@ -1547,6 +1919,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     t.objectProperty(t.identifier('data'), t.identifier('data'), false, true),
     t.objectProperty(t.identifier('handlers'), t.identifier('handlers'), false, true),
     t.objectProperty(t.identifier('styles'), t.identifier('styles'), false, true),
+    t.objectProperty(t.identifier('layoutWidth'), t.identifier('layoutWidth'), false, true),
   ];
   if (externalClassSet.size > 0) {
     paramProps.push(
@@ -1575,7 +1948,61 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     ),
   );
 
-  const program = t.program([...imports, fnDecl]);
+  const templateDecls: t.Statement[] = [];
+  for (const { name, body } of templateBodies.values()) {
+    const props = t.cloneNode(paramPattern, true);
+    props.typeAnnotation = t.tsTypeAnnotation(
+      t.tsIntersectionType([
+        t.tsTypeReference(
+          t.identifier('Omit'),
+          t.tsTypeParameterInstantiation([
+            t.tsTypeReference(t.identifier(pascal + 'ViewProps')),
+            t.tsLiteralType(t.stringLiteral('data')),
+          ]),
+        ),
+        t.tsTypeLiteral([
+          t.tsPropertySignature(
+            t.identifier('data'),
+            t.tsTypeAnnotation(
+              t.tsTypeReference(
+                t.identifier('Record'),
+                t.tsTypeParameterInstantiation([t.tsStringKeyword(), t.tsAnyKeyword()]),
+              ),
+            ),
+          ),
+        ]),
+      ]),
+    );
+    templateDecls.push(
+      t.functionDeclaration(
+        t.identifier(name),
+        [props],
+        t.blockStatement([t.returnStatement(body)]),
+      ),
+    );
+  }
+  if (templateBodies.size)
+    ctx.addDiagnostic({
+      code: 'MP2010',
+      severity: 'warning',
+      blocking: false,
+      feature: 'type.template',
+      message: 'Review dynamic template data fields in ' + component.source,
+      span: { file: component.source, start: 0, end: 0 },
+    });
+  if (dynamicRegistry) {
+    const entries = [...templateBodies]
+      .map(([key, def]) => '[' + JSON.stringify(key) + ',' + def.name + ']')
+      .join(',');
+    templateDecls.push(
+      ...parse(
+        `const templates=new Map([${entries}]);
+      function lookupTemplate(key:unknown){const template=templates.get(String(key));if(!template&&__DEV__)console.warn('Unknown template',key);return template;}`,
+        { sourceType: 'module', plugins: ['typescript'] },
+      ).program.body,
+    );
+  }
+  const program = t.program([...imports, ...templateDecls, fnDecl]);
   const rawCode = generate(program, { jsescOption: { minimal: true } }).code;
   const formatted = await formatTypeScript(rawCode, `${pascal}View.tsx`);
 

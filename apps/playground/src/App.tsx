@@ -1,41 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { CompilationManifest, Diagnostic } from '@weapp-convertor/core';
+import type { CompileResult, Diagnostic } from '@weapp-convertor/core';
+import {
+  createBrowserCompiler,
+  exportZip as pack,
+  importZip,
+  decodeProject,
+  type BrowserFiles,
+} from '@weapp-convertor/host-browser';
 import { PRESETS } from './presets';
-import { createZipArchive } from './zip';
-
-interface ApiGeneratedFile {
-  path: string;
-  kind: 'code' | 'asset' | 'report' | 'config';
-  content: string;
-}
-
-interface ApiCompileResponse {
-  status: 'success' | 'partial' | 'failed';
-  diagnostics: Diagnostic[];
-  manifest: CompilationManifest;
-  files: ApiGeneratedFile[];
-  error?: string;
-}
-
 export function App() {
   const [presetId, setPresetId] = useState(PRESETS[0]!.id);
-  const [files, setFiles] = useState<Record<string, string>>(PRESETS[0]!.files);
-  const [activeInputFile, setActiveInputFile] = useState(Object.keys(PRESETS[0]!.files)[1]!);
+  const [files, setFiles] = useState<BrowserFiles>(PRESETS[0]!.files);
+  const [activeInputFile, setActiveInputFile] = useState('index.wxml');
   const [activeOutputFile, setActiveOutputFile] = useState('');
   const [migration, setMigration] = useState<'view' | 'component' | 'project'>('component');
-  const [target, setTarget] = useState<string>('react-native');
-  const [mode, setMode] = useState<'strict' | 'best-effort'>('strict');
+  const [mode, setMode] = useState<'strict' | 'best-effort'>('best-effort');
   const [stateMode, setStateMode] = useState<'auto' | 'hooks' | 'store'>('auto');
   const [emitIR, setEmitIR] = useState(false);
-  const [tier1, setTier1] = useState(false);
+  const [compiler] = useState(() => createBrowserCompiler());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<ApiCompileResponse | null>(null);
+  const [result, setResult] = useState<CompileResult | null>(null);
 
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  const currentPreset = PRESETS.find((p) => p.id === presetId) ?? PRESETS[0]!;
+  const currentPreset = PRESETS.find((p) => p.id === presetId);
+  const kind = currentPreset?.kind ?? 'project';
+  const componentName = currentPreset?.componentName ?? 'ImportedProject';
+  useEffect(() => () => compiler.close(), [compiler]);
 
   const runCompile = useCallback(async () => {
     abortRef.current?.abort();
@@ -44,29 +37,11 @@ export function App() {
     setLoading(true);
     setError(null);
     try {
-      const effectiveMigration = currentPreset.kind === 'project' ? 'project' : migration;
-      const resp = await fetch('/api/compile', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: ac.signal,
-        body: JSON.stringify({
-          kind: currentPreset.kind,
-          componentName: currentPreset.componentName,
-          files,
-          options: {
-            migration: effectiveMigration,
-            target,
-            mode,
-            stateMode,
-            emitIR,
-            tier1,
-          },
-        }),
-      });
-      const data = (await resp.json()) as ApiCompileResponse;
-      if (!resp.ok) {
-        throw new Error(data.error ?? `HTTP ${resp.status}`);
-      }
+      const data = await compiler.compile(
+        { kind, componentName, files, options: { migration, mode, stateMode, emitIR } },
+        ac.signal,
+      );
+      if (ac.signal.aborted) return;
       setResult(data);
       setActiveOutputFile((prev) =>
         data.files.some((f) => f.path === prev)
@@ -76,18 +51,23 @@ export function App() {
             ''),
       );
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (ac.signal.aborted) return;
+      setResult(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (!ac.signal.aborted) setLoading(false);
     }
-  }, [currentPreset, files, migration, target, mode, stateMode, emitIR, tier1]);
+  }, [kind, componentName, compiler, files, migration, mode, stateMode, emitIR]);
 
   useEffect(() => {
+    setLoading(true);
     const timer = setTimeout(() => {
       void runCompile();
     }, 250);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      abortRef.current?.abort();
+    };
   }, [runCompile]);
 
   const handlePresetChange = (nextId: string) => {
@@ -96,13 +76,16 @@ export function App() {
     setPresetId(nextId);
     setFiles({ ...preset.files });
     setMigration(preset.kind === 'project' ? 'project' : 'component');
-    setActiveInputFile(Object.keys(preset.files)[0]!);
+    setActiveInputFile(
+      Object.keys(preset.files).find((path) => path.endsWith('.wxml')) ??
+        Object.keys(preset.files)[0]!,
+    );
   };
 
   const jumpToDiagnostic = (diag: Diagnostic) => {
     if (!diag.span) return;
     const targetFile = diag.span.file;
-    if (targetFile in files) {
+    if (Object.hasOwn(files, targetFile)) {
       setActiveInputFile(targetFile);
       requestAnimationFrame(() => {
         if (editorRef.current) {
@@ -113,16 +96,57 @@ export function App() {
     }
   };
 
+  const importFiles = async (list: FileList | null) => {
+    if (!list?.length) return;
+    try {
+      const next =
+        list.length === 1 && list[0]!.name.toLowerCase().endsWith('.zip')
+          ? importZip(new Uint8Array(await list[0]!.arrayBuffer()))
+          : decodeProject(
+              Object.fromEntries(
+                await Promise.all(
+                  Array.from(list)
+                    .filter(
+                      (f) =>
+                        !/(^|\/)(node_modules|\.git|miniprogram_npm|\.weapp-convertor)\//.test(
+                          f.webkitRelativePath,
+                        ),
+                    )
+                    .map(async (f) => [
+                      f.webkitRelativePath || f.name,
+                      new Uint8Array(await f.arrayBuffer()),
+                    ]),
+                ),
+              ),
+            );
+      const entry = Object.keys(next).find((p) => p.endsWith('.wxml'));
+      if (!entry) throw new Error('Missing WXML input');
+      setFiles(next);
+      setActiveInputFile(entry);
+      setPresetId('import');
+      setMigration('project');
+    } catch (err) {
+      setError(String(err));
+    }
+  };
   const selectedOutput = result?.files.find((f) => f.path === activeOutputFile);
 
   const exportZip = () => {
+    try {
+      downloadZip();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const downloadZip = () => {
     if (!result || result.files.length === 0) return;
-    const bytes = createZipArchive(result.files);
+    const bytes = pack(result.files);
     const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/zip' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${currentPreset.componentName.toLowerCase()}-rn.zip`;
+    link.download = `${componentName.toLowerCase()}-rn.zip`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -136,6 +160,7 @@ export function App() {
         <label>
           Preset
           <select value={presetId} onChange={(e) => handlePresetChange(e.target.value)}>
+            {!currentPreset && <option value="import">Imported project</option>}
             {PRESETS.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.label}
@@ -143,22 +168,33 @@ export function App() {
             ))}
           </select>
         </label>
-        <label>
-          Target
-          <select value={target} onChange={(e) => setTarget(e.target.value)}>
-            <option value="react-native">react-native</option>
-          </select>
-        </label>
+        <button onClick={() => document.getElementById('archive')?.click()}>Import ZIP</button>
+        <input
+          hidden
+          id="archive"
+          type="file"
+          accept=".zip"
+          onChange={(e) => void importFiles(e.target.files)}
+        />
+        <button onClick={() => document.getElementById('folder')?.click()}>Folder</button>
+        <input
+          hidden
+          id="folder"
+          type="file"
+          multiple
+          {...{ webkitdirectory: '' }}
+          onChange={(e) => void importFiles(e.target.files)}
+        />
         <label>
           Migration
           <select
-            value={currentPreset.kind === 'project' ? 'project' : migration}
-            disabled={currentPreset.kind === 'project'}
+            value={migration}
+            disabled={kind === 'project'}
             onChange={(e) => setMigration(e.target.value as 'view' | 'component' | 'project')}
           >
             <option value="view">view</option>
             <option value="component">component</option>
-            <option value="project">project</option>
+            {kind === 'project' && <option value="project">project</option>}
           </select>
         </label>
         <label>
@@ -186,16 +222,13 @@ export function App() {
           <input type="checkbox" checked={emitIR} onChange={(e) => setEmitIR(e.target.checked)} />
           IR
         </label>
-        <label title="Enable Tier 1 native adapters (slider, picker, MMKV, location, media, clipboard, network)">
-          <input type="checkbox" checked={tier1} onChange={(e) => setTier1(e.target.checked)} />
-          Tier 1
-        </label>
+
         <button className="primary" onClick={() => void runCompile()} disabled={loading}>
           {loading ? 'Compiling...' : 'Compile'}
         </button>
         <button
           onClick={exportZip}
-          disabled={!result || result.files.length === 0}
+          disabled={loading || !result || result.files.length === 0}
           title="Download generated React Native files as a ZIP archive"
         >
           Export ZIP
@@ -221,10 +254,14 @@ export function App() {
             ))}
           </div>
           <textarea
+            aria-label={activeInputFile}
             ref={editorRef}
             className="editor"
             spellCheck={false}
-            value={files[activeInputFile] ?? ''}
+            value={String(
+              typeof files[activeInputFile] === 'string' ? files[activeInputFile] : 'Binary asset',
+            )}
+            readOnly={typeof files[activeInputFile] !== 'string'}
             onChange={(e) => setFiles((prev) => ({ ...prev, [activeInputFile]: e.target.value }))}
           />
         </section>
@@ -243,8 +280,10 @@ export function App() {
           </div>
           <pre className="code-view">
             {error
-              ? `Error: ${error}\n\nStart local compiler server with: pnpm --filter @weapp-convertor/cli dev`
-              : (selectedOutput?.content ?? 'No output emitted.')}
+              ? 'Error: ' + error
+              : selectedOutput?.content instanceof Uint8Array
+                ? 'Binary asset'
+                : (selectedOutput?.content ?? 'No output emitted.')}
           </pre>
         </section>
       </main>
@@ -256,7 +295,9 @@ export function App() {
             <div style={{ fontSize: 12, color: '#3fb950' }}>No diagnostics.</div>
           )}
           {result?.diagnostics.map((d, idx) => (
-            <div
+            <button
+              type="button"
+              disabled={!d.span || !Object.hasOwn(files, d.span.file)}
               key={`${d.code}-${idx}`}
               className={`diag-item ${d.severity}`}
               onClick={() => jumpToDiagnostic(d)}
@@ -264,7 +305,7 @@ export function App() {
               <strong>{d.code}</strong> [{d.severity}]{' '}
               {d.span ? `(${d.span.file}:${d.span.start}) ` : ''}
               {d.message}
-            </div>
+            </button>
           ))}
         </div>
 
@@ -287,6 +328,7 @@ export function App() {
                     <td>{area}</td>
                     <td>{stats.detected}</td>
                     <td>{stats.supported}</td>
+                    <td>{stats.partial}</td>
                     <td>{stats.manual}</td>
                     <td>{stats.unsupported}</td>
                   </tr>

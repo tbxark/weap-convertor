@@ -118,6 +118,7 @@ export interface ComputedStyleBucket {
   selectors: string[];
   declarations: Record<string, StyleDeclarationIR>;
   hasRpx: boolean;
+  condition?: { classes: string[]; media?: string };
 }
 
 export function compareDeclarations(a: StyleDeclarationIR, b: StyleDeclarationIR): number {
@@ -133,7 +134,9 @@ export function resolveCascadeForElement(
   ancestors: readonly ElementStyleMatchContext[],
   rules: readonly StyleRuleIR[],
 ): { declarations: Record<string, StyleDeclarationIR>; matchedSelectors: string[] } {
-  const matchedRules = rules.filter((r) => selectorMatchesElement(r, element, ancestors));
+  const matchedRules = rules.filter(
+    (r) => !r.media && selectorMatchesElement(r, element, ancestors),
+  );
   const declarations: Record<string, StyleDeclarationIR> = {};
   const matchedSelectors: string[] = [];
 
@@ -182,15 +185,24 @@ export function collectGenericStyleBuckets(
   const textContainerTags = cascadeOptions.textContainerTags ?? DEFAULT_RN_TEXT_CONTAINERS;
   // Respect styleIsolation (§7.2)
   const useAppRules =
-    isPage ||
+    (isPage && config.styleIsolation !== 'page-isolated') ||
     config.addGlobalClass ||
     config.styleIsolation === 'apply-shared' ||
     config.styleIsolation === 'shared' ||
     config.styleIsolation === 'page-apply-shared' ||
     config.styleIsolation === 'page-shared';
 
-  const effectiveRules: StyleRuleIR[] = [...(useAppRules ? appRules : []), ...componentRules];
+  // App and local sheets each start at order zero. Rebase the combined cascade.
+  const effectiveRules =
+    useAppRules && appRules.length
+      ? [...appRules, ...componentRules].map((rule, order) => ({
+          ...rule,
+          order,
+          declarations: rule.declarations.map((decl) => ({ ...decl, order })),
+        }))
+      : componentRules;
 
+  const mediaRules = effectiveRules.filter((rule) => rule.media);
   const buckets = new Map<string, ComputedStyleBucket>();
   const nodeStyleKeys = new Map<string, string[]>();
   const nodeTextStyleKeys = new Map<string, string[]>();
@@ -235,6 +247,7 @@ export function collectGenericStyleBuckets(
   let initialInheritedText: Record<string, StyleDeclarationIR>;
   const initialAncestors: ElementStyleMatchContext[] = [];
   if (isPage) {
+    initialAncestors.push({ tag: 'page', classes: [] });
     const pageResolved = resolveCascadeForElement({ tag: 'page', classes: [] }, [], effectiveRules);
     const pageViewDecls: Record<string, StyleDeclarationIR> = {};
     const pageTextDecls: Record<string, StyleDeclarationIR> = {};
@@ -310,6 +323,14 @@ export function collectGenericStyleBuckets(
               .filter(Boolean),
           );
         }
+        if (classAttr && 'parts' in classAttr.value) {
+          // Only whole words bounded by whitespace or the start/end are static.
+          const words = classAttr.value.parts
+            .map((s) => (s.kind === 'literal' ? s.value : '\0'))
+            .join('')
+            .split(/\s+/);
+          staticClasses.push(...words.filter((c) => c && !c.includes('\0')));
+        }
         // Also collect statically truthy `class:<name>` framework attributes (e.g. `class:active` or `class:active="true"`)
         for (const attr of node.attrs) {
           if (
@@ -380,6 +401,34 @@ export function collectGenericStyleBuckets(
           }
           walk(node.children, [...ancestors, elCtx], nextInheritedText);
         }
+        const dynamic = classAttr && classAttr.value.kind !== 'literal';
+        const variants = (dynamic ? effectiveRules : mediaRules)
+          .flatMap((rule) => {
+            const classes = rule.parsedSelector.classes.filter((c) => !staticClasses.includes(c));
+            if ((!rule.media && !classes.length) || (classes.length && !dynamic)) return [];
+            if (
+              !selectorMatchesElement(
+                rule,
+                { ...elCtx, classes: [...staticClasses, ...classes] },
+                ancestors,
+              )
+            )
+              return [];
+            return rule.declarations
+              .filter(
+                (d) =>
+                  !declarations[d.property] ||
+                  compareDeclarations(declarations[d.property]!, d) <= 0,
+              )
+              .map((d) => ({ rule, classes, d }));
+          })
+          .sort((a, b) => compareDeclarations(a.d, b.d));
+        for (const { rule, classes, d } of variants) {
+          if (splitTextOnlyProps && tagLower !== 'text' && isTextOnlyProp(d.property)) continue;
+          const key = addBucket('variant', [], [rule.selector], { [d.property]: d });
+          buckets.get(key)!.condition = { classes, ...(rule.media ? { media: rule.media } : {}) };
+          nodeStyleKeys.set(node.id, [...(nodeStyleKeys.get(node.id) ?? []), key]);
+        }
       } else if (node.kind === 'fragment' || node.kind === 'unsupported') {
         // block/fragment does NOT generate a native layout node, so keep same logical ancestors
         walk(node.children, ancestors, inheritedText);
@@ -398,17 +447,14 @@ export function collectGenericStyleBuckets(
   // Also keep standalone class rules that might be referenced dynamically (e.g., class="{{active ? 'btn-active' : 'btn'}}")
   for (const rule of componentRules) {
     if (
+      !rule.media &&
       rule.parsedSelector.classes.length === 1 &&
       rule.parsedSelector.tags.length === 0 &&
       rule.parsedSelector.ids.length === 0 &&
       rule.parsedSelector.combinators.length === 0
     ) {
       const cls = rule.parsedSelector.classes[0]!;
-      const alreadyHasDirect = [...buckets.values()].some(
-        (b) =>
-          b.styleKey === sanitizeIdentifier(cls, 'style') && b.selectors.includes(rule.selector),
-      );
-      if (!alreadyHasDirect && rule.declarations.length > 0) {
+      if (rule.declarations.length > 0) {
         const key = sanitizeIdentifier(cls, 'style');
         if (!buckets.has(key)) {
           usedBucketNames.add(key);

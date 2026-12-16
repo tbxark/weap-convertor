@@ -125,7 +125,7 @@ function loadGeneratedModules(files: Array<{ path: string; content: string | Uin
 }
 
 describe('Generated React Native Runtime Execution', () => {
-  it('renders compiled component JSX, :host styles, wx:for lists, dataset casing, and Tier 0 widgets', async () => {
+  it('renders compiled component JSX, :host styles, wx:for lists, dataset casing, and built-in widgets', async () => {
     const res = await compile(
       {
         componentName: 'WidgetPanel',

@@ -140,6 +140,50 @@ function convertRawValueToIR(
   return { kind: 'unsupported', raw: String(val) };
 }
 
+function parseLength(raw: string, scale: number): StyleValueIR | undefined {
+  const calc = /^calc\((.*)\)$/.exec(raw);
+  if (!calc && !/^-?\d*\.?\d+v[wh]$/.test(raw)) return;
+  const source = (calc?.[1] ?? raw).trim();
+  if (!/^-?\d*\.?\d+(?:r?px|v[wh])(?:\s+[+-]\s+\d*\.?\d+(?:r?px|v[wh]))*$/.test(source)) return;
+  const lengths = { px: 0, rpx: 0, vw: 0, vh: 0 };
+  for (const [, sign, value, unit] of source.matchAll(/([+-]?)\s*(\d*\.?\d+)(r?px|v[wh])/g)) {
+    lengths[unit as keyof typeof lengths] += (sign === '-' ? -1 : 1) * Number(value);
+  }
+  lengths.px *= scale;
+  return { kind: 'length', ...lengths };
+}
+
+type Frames = Record<string, Record<string, unknown>>;
+function parseMotion(
+  property: string,
+  raw: string,
+  keyframes: Map<string, Frames>,
+): StyleValueIR | undefined {
+  const match =
+    /^([\w-]+)\s+(\d*\.?\d+m?s)(?:\s+(linear|ease|ease-in|ease-out|ease-in-out))?(?:\s+(infinite|\d+))?$/.exec(
+      raw,
+    );
+  if (!match) return;
+  const [, target, duration, timing = 'ease', count] = match;
+  if (!target || !duration) return;
+  const common = { duration, timing, target: getPropertyName(target) };
+  if (
+    property === 'transition' &&
+    !count &&
+    /^(opacity|transform|background-color|width|height|all)$/.test(target)
+  )
+    return { kind: 'motion', ...common };
+  const frames = keyframes.get(target);
+  if (property === 'animation' && frames)
+    return {
+      kind: 'motion',
+      ...common,
+      frames,
+      iterations: count === 'infinite' ? 'infinite' : Number(count ?? 1),
+    };
+  return;
+}
+
 export function convertCssDeclaration(
   property: string,
   rawValue: string,
@@ -149,9 +193,45 @@ export function convertCssDeclaration(
   span: SourceSpan,
   ctx: CompilationContext,
 ): StyleDeclarationIR[] {
+  const custom = ctx.stylePropertyRules.get(property.trim().toLowerCase());
+  if (custom?.transform) {
+    const value = custom.transform(rawValue);
+    if (!value) return [];
+    return [
+      {
+        id: createNodeId(span.file, span.start, property),
+        span,
+        property: custom.rnProperty ?? property,
+        value,
+        important,
+        specificity,
+        order,
+      },
+    ];
+  }
+  property = custom?.rnProperty ?? property;
   const propLower = property.trim().toLowerCase();
   const valTrim = rawValue.trim();
 
+  const length = parseLength(valTrim, ctx.options.pxScale);
+  if (
+    length &&
+    /^(?:width|height|(?:min|max)-(?:width|height)|(?:margin|padding)(?:-(?:top|left|right|bottom))?|top|left|bottom|right|font-size|line-height|gap|border-radius)$/.test(
+      propLower,
+    )
+  ) {
+    return [
+      {
+        id: createNodeId(span.file, span.start, property),
+        span,
+        property: getPropertyName(propLower),
+        value: length,
+        important,
+        specificity,
+        order,
+      },
+    ];
+  }
   // Check unsupported functions / units / values
   if (/calc\s*\(/i.test(valTrim) || /url\s*\(/i.test(valTrim)) {
     ctx.addDiagnostic({
@@ -254,7 +334,7 @@ export function convertCssDeclaration(
 
   // Check CSS border shorthand or standard properties via css-to-react-native
   try {
-    const camelProp = getPropertyName(propLower);
+    const camelProp = custom?.rnProperty ?? getPropertyName(propLower);
     const rnObj = getStylesForProperty(camelProp, rewritten, true) as Record<string, unknown>;
     const out: StyleDeclarationIR[] = [];
     for (const [rnProp, rnVal] of Object.entries(rnObj)) {
@@ -330,7 +410,7 @@ export async function parseStyleSource(
     });
     return { rules: [], dependencies: [] };
   }
-  visited.add(normFile);
+  visited = new Set(visited).add(normFile);
 
   const preprocessed = await preprocessStyle(source, normFile, ctx);
   const allDeps = new Set<string>(preprocessed.dependencies);
@@ -355,11 +435,61 @@ export async function parseStyleSource(
     return { rules, dependencies: [...allDeps].sort() };
   }
 
+  const keyframes = new Map<string, Frames>();
+  const variables = new Map<string, string>();
+  root.walkRules((rule) => {
+    if (rule.selector === 'page' || rule.selector === ':root')
+      rule.walkDecls(/^--/, (d) => {
+        variables.set(d.prop, d.value);
+      });
+  });
+  root.walkAtRules('keyframes', (at) => {
+    const frames: Frames = {};
+    let valid = true;
+    at.each((rule) => {
+      if (rule.type === 'comment') return;
+      if (
+        rule.type !== 'rule' ||
+        !rule.selectors.every((s) => /^(from|to|(?:100|\d{1,2})%)$/.test(s))
+      ) {
+        valid = false;
+        return;
+      }
+      const frame: Record<string, unknown> = {};
+      rule.walkDecls((d) => {
+        if (d.prop === 'opacity' && /^(?:0?\.\d+|0|1)$/.test(d.value))
+          frame.opacity = Number(d.value);
+        else if (
+          d.prop === 'transform' &&
+          /^(?:rotate\(-?[\d.]+deg\)|scale\([\d.]+\)|translate[XY]\(-?[\d.]+px\))$/.test(d.value)
+        ) {
+          try {
+            frame.transform = getStylesForProperty('transform', d.value, true).transform;
+          } catch {
+            valid = false;
+          }
+        } else valid = false;
+      });
+      for (const selector of rule.selectors) frames[selector] = frame;
+    });
+    if (valid && Object.keys(frames).length) keyframes.set(at.params, frames);
+  });
+
   const processContainer = async (nodes: postcss.ChildNode[], media?: string): Promise<void> => {
     for (const node of nodes) {
       if (node.type === 'atrule') {
         const atRule = node as AtRule;
         const name = atRule.name.toLowerCase();
+        if (name === 'keyframes' && keyframes.has(atRule.params)) continue;
+        if (
+          name === 'media' &&
+          !media &&
+          /^\((min|max)-width:\s*\d+(?:\.\d+)?px\)$/.test(atRule.params) &&
+          atRule.nodes
+        ) {
+          await processContainer(atRule.nodes, atRule.params);
+          continue;
+        }
         const span: SourceSpan = {
           file: normFile,
           start: atRule.source?.start?.offset ?? 0,
@@ -372,8 +502,7 @@ export async function parseStyleSource(
             .replace(/^['"]|['"]$/g, '')
             .replace(/^url\(['"]?|['"]?\)$/g, '');
           const isDeniedTilted =
-            rawTarget.startsWith('~') &&
-            !applyResolveAlias(rawTarget, ctx.options.resolveAlias).matched;
+            rawTarget.startsWith('~') && !applyResolveAlias(rawTarget, ctx.aliases).matched;
           if (!rawTarget || /^(https?:|data:)/i.test(rawTarget) || isDeniedTilted) {
             ctx.addDiagnostic({
               code: DiagnosticCodes.STYLE_IMPORT_DENIED,
@@ -416,11 +545,6 @@ export async function parseStyleSource(
           continue;
         }
 
-        if (name === 'media') {
-          await processContainer(atRule.nodes ?? [], atRule.params);
-          continue;
-        }
-
         ctx.addDiagnostic({
           code: DiagnosticCodes.UNSUPPORTED_SELECTOR_OR_RULE,
           severity: 'error',
@@ -440,6 +564,17 @@ export async function parseStyleSource(
           end: rule.source?.end?.offset ?? 0,
         };
 
+        if (
+          rule.selector === ':root' &&
+          rule.nodes.every(
+            (d) => d.type === 'comment' || (d.type === 'decl' && d.prop.startsWith('--')),
+          )
+        )
+          continue;
+        const local = new Map(variables);
+        rule.walkDecls(/^--/, (d) => {
+          local.set(d.prop, d.value);
+        });
         const selectors = rule.selectors ?? [rule.selector];
         for (const rawSel of selectors) {
           const order = orderCounter.value++;
@@ -454,9 +589,41 @@ export async function parseStyleSource(
                 start: decl.source?.start?.offset ?? ruleSpan.start,
                 end: decl.source?.end?.offset ?? ruleSpan.end,
               };
+              if (decl.prop.startsWith('--')) return;
+              const value = decl.value.replace(
+                /var\(\s*(--[\w-]+)\s*(?:,\s*([^()]+))?\)/g,
+                (raw, key, fallback) => local.get(key) ?? fallback ?? raw,
+              );
+              if (
+                decl.prop === 'animation' ||
+                decl.prop === 'transition' ||
+                value.includes('var(')
+              ) {
+                const motion = parseMotion(decl.prop, value, keyframes);
+                if (motion)
+                  declarations.push({
+                    id: createNodeId(normFile, declSpan.start, decl.prop),
+                    span: declSpan,
+                    property: decl.prop,
+                    value: motion,
+                    important: Boolean(decl.important),
+                    specificity,
+                    order,
+                  });
+                else
+                  ctx.addDiagnostic({
+                    code: DiagnosticCodes.UNSUPPORTED_STYLE_UNIT_OR_PROP,
+                    feature: 'style.dynamic',
+                    severity: 'error',
+                    blocking: true,
+                    span: declSpan,
+                    message: 'Cannot resolve ' + decl.prop + ': ' + value,
+                  });
+                return;
+              }
               const converted = convertCssDeclaration(
                 decl.prop,
-                decl.value,
+                value,
                 Boolean(decl.important),
                 specificity,
                 order,
@@ -472,10 +639,10 @@ export async function parseStyleSource(
               id: createNodeId(normFile, ruleSpan.start, `rule_${order}`),
               span: ruleSpan,
               selector: rawSel.trim(),
+              ...(media ? { media } : {}),
               parsedSelector: parsed,
               specificity,
               order,
-              ...(media !== undefined ? { media } : {}),
               declarations,
             });
           }

@@ -4,7 +4,7 @@ import {
   type CompilerPlugin,
   type TargetBackend,
 } from '@weapp-convertor/core';
-import { compile, compileProject, createReactNativeTier1Plugin } from './index.js';
+import { compile, compileProject } from './index.js';
 
 const COUNTER_WXML = `<view class="container">
   <text class="title">{{title}}: {{count}}</text>
@@ -416,13 +416,12 @@ describe('@weapp-convertor/compiler', () => {
       });`,
     });
 
-    const res = await compileProject(
-      { root: '.', fs },
-      { migration: 'project', mode: 'strict', profile: 'expo' },
-    );
-
-    expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
-    expect(res.status).toBe('success');
+    const res = await compileProject({ root: '.', fs }, { migration: 'project', profile: 'expo' });
+    expect(res.diagnostics.filter((d) => d.blocking).map((d) => d.feature)).toEqual([
+      'config.externalComponent',
+    ]);
+    expect(res.status).toBe('partial');
+    expect(res.files.some((f) => f.path === 'src/custom/components/VanButton.tsx')).toBe(true);
     const nav = String(res.files.find((f) => f.path.endsWith('AppNavigator.tsx'))?.content ?? '');
     expect(nav).toContain('initialRouteName="pages/entry/index"');
     expect(nav).toContain('headerShown: false');
@@ -446,10 +445,10 @@ describe('@weapp-convertor/compiler', () => {
       res.files.find((f) => f.path.endsWith('screens/PagesEntryIndex/usePagesEntryIndex.ts'))
         ?.content ?? '',
     );
-    expect(entryHook).toContain('useEffect');
+    expect(entryHook).toContain('usePageLifecycle');
     expect(entryHook).toContain('onPullDownRefresh');
 
-    const transitiveWxs = res.files.find((f) => f.path === 'src/generated/wxs/math.ts');
+    const transitiveWxs = res.files.find((f) => f.path === 'src/generated/wxs/deps/utils/math.ts');
     expect(transitiveWxs?.content).toContain('export { addOne }');
 
     expect(
@@ -569,7 +568,7 @@ describe('@weapp-convertor/compiler', () => {
     expect(hook).toContain('initial: (nextVal: unknown)');
   });
 
-  it('compiles Tier 0 components (progress, checkbox, radio, rich-text) and transfer APIs with zero extra deps', async () => {
+  it('compiles built-in components (progress, checkbox, radio, rich-text) and transfer APIs with zero extra deps', async () => {
     const res = await compile(
       {
         componentName: 'FormWidgets',
@@ -608,10 +607,10 @@ describe('@weapp-convertor/compiler', () => {
 
     expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
     expect(res.status).toBe('success');
-    expect(Object.keys(res.manifest.dependencies)).toEqual([]);
+    expect(res.manifest.dependencies).toEqual({ 'expo-file-system': '~58.0.18' });
 
     const paths = res.files.map((f) => f.path);
-    expect(paths).toContain('src/generated/runtime/components/tier0.tsx');
+    expect(paths).toContain('src/generated/runtime/components/controls.tsx');
     expect(paths).toContain('src/generated/runtime/adapters/transfer.ts');
 
     const view = String(
@@ -627,7 +626,7 @@ describe('@weapp-convertor/compiler', () => {
     expect(hook).toContain('wxDownloadFile(');
   });
 
-  it('injects Tier 1 dependencies and Expo permissions only when createReactNativeTier1Plugin() features are used', async () => {
+  it('injects native dependencies and Expo permissions only when native features are used', async () => {
     const fs = new MemoryVirtualFileSystem({
       'app.json': JSON.stringify({ pages: ['pages/device/index'] }),
       'pages/device/index.json': JSON.stringify({}),
@@ -645,23 +644,22 @@ describe('@weapp-convertor/compiler', () => {
     });
 
     const res = await compileProject(
-      { root: 'tier1-app', fs },
+      { root: 'native-app', fs },
       {
         mode: 'strict',
         profile: 'expo',
-        plugins: [createReactNativeTier1Plugin()],
       },
     );
 
     expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
     expect(res.status).toBe('success');
     expect(res.manifest.dependencies).toMatchObject({
-      '@react-native-community/slider': '^4.5.0',
-      '@react-native-picker/picker': '^2.11.0',
-      'expo-location': '~18.0.0',
+      '@react-native-community/slider': '5.2.1',
+      '@react-native-picker/picker': '2.11.4',
+      'expo-location': '~58.0.24',
       'react-native-mmkv': '^3.2.0',
     });
-    // Unused Tier 1 packages (like expo-clipboard, expo-image-picker, netinfo) must NOT be injected
+    // Unused native packages (like expo-clipboard, expo-image-picker, netinfo) must NOT be injected
     expect(res.manifest.dependencies['expo-clipboard']).toBeUndefined();
     expect(res.manifest.dependencies['expo-image-picker']).toBeUndefined();
     expect(res.manifest.dependencies['@react-native-community/netinfo']).toBeUndefined();

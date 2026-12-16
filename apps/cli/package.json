@@ -20,7 +20,6 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "dev": "node ./dist/bin.js serve",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

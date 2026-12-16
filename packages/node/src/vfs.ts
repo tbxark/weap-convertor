@@ -33,7 +33,7 @@ export class NodeVirtualFileSystem implements VirtualFileSystem {
     return this.rootRealPromise;
   }
 
-  private async resolveInsideRoot(rawPath: string, mustExist: boolean): Promise<string> {
+  private async resolveInsideRoot(rawPath: string, directory = false): Promise<string> {
     if (rawPath.includes('\0')) {
       throw new VfsSecurityError(`Null byte in path: ${rawPath}`);
     }
@@ -50,51 +50,48 @@ export class NodeVirtualFileSystem implements VirtualFileSystem {
     const rootReal = await this.getRootReal();
 
     const relAbs = path.relative(this.rootAbs, candidate);
-    if (relAbs.startsWith('..') || path.isAbsolute(relAbs)) {
+    if (relAbs === '..' || relAbs.startsWith('..' + path.sep) || path.isAbsolute(relAbs)) {
       throw new VfsSecurityError(`Path escapes root: ${rawPath}`);
     }
 
-    if (mustExist) {
-      const real = await fs.realpath(candidate);
-      const relReal = path.relative(rootReal, real);
-      if (relReal.startsWith('..') || path.isAbsolute(relReal)) {
-        throw new VfsSecurityError(`Symlink escapes root: ${rawPath}`);
-      }
-      const stat = await fs.stat(real);
-      if (stat.size > this.maxFileBytes) {
-        throw new VfsSecurityError(
-          `File "${norm}" exceeds max allowed size (${this.maxFileBytes} bytes)`,
-        );
-      }
-      return real;
+    const real = await fs.realpath(candidate);
+    const relReal = path.relative(rootReal, real);
+    if (relReal === '..' || relReal.startsWith('..' + path.sep) || path.isAbsolute(relReal)) {
+      throw new VfsSecurityError(`Symlink escapes root: ${rawPath}`);
     }
-
-    return candidate;
+    const stat = await fs.stat(real);
+    if (directory ? !stat.isDirectory() : !stat.isFile())
+      throw new VfsSecurityError('Unexpected file type: ' + norm);
+    if (!directory && stat.size > this.maxFileBytes) {
+      throw new VfsSecurityError(
+        `File "${norm}" exceeds max allowed size (${this.maxFileBytes} bytes)`,
+      );
+    }
+    return real;
   }
 
   async exists(rawPath: string): Promise<boolean> {
     try {
-      const real = await this.resolveInsideRoot(rawPath, true);
-      const stat = await fs.stat(real);
-      return stat.isFile();
+      await this.resolveInsideRoot(rawPath);
+      return true;
     } catch {
       return false;
     }
   }
 
   async readText(rawPath: string): Promise<string> {
-    const real = await this.resolveInsideRoot(rawPath, true);
+    const real = await this.resolveInsideRoot(rawPath);
     return fs.readFile(real, 'utf8');
   }
 
   async readBinary(rawPath: string): Promise<Uint8Array> {
-    const real = await this.resolveInsideRoot(rawPath, true);
+    const real = await this.resolveInsideRoot(rawPath);
     const buf = await fs.readFile(real);
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   }
 
   async list(dir?: string): Promise<string[]> {
-    const base = dir ? await this.resolveInsideRoot(dir, false) : this.rootAbs;
+    const base = dir ? await this.resolveInsideRoot(dir, true) : this.rootAbs;
     const files = await glob('**/*', {
       cwd: base,
       onlyFiles: true,
@@ -106,6 +103,6 @@ export class NodeVirtualFileSystem implements VirtualFileSystem {
   }
 
   async realpath(rawPath: string): Promise<string> {
-    return this.resolveInsideRoot(rawPath, true);
+    return this.resolveInsideRoot(rawPath);
   }
 }

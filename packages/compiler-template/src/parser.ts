@@ -15,6 +15,7 @@ import {
 import {
   buildSegments,
   decodeWxmlEntities,
+  findInterpolationEnd,
   parseTemplateDataExpression,
   parseWxmlExpression,
   tokenizeInterpolation,
@@ -78,7 +79,6 @@ function parseEventName(attrName: string): {
 function findOpeningTagEnd(source: string, start: number): number {
   let i = start;
   let quote: string | null = null;
-  let braceDepth = 0;
   while (i < source.length) {
     const ch = source[i]!;
     if (quote) {
@@ -96,16 +96,11 @@ function findOpeningTagEnd(source: string, start: number): number {
       continue;
     }
     if (ch === '{' && source[i + 1] === '{') {
-      braceDepth++;
-      i += 2;
+      i = findInterpolationEnd(source, i);
+      if (i === -1) return -1;
       continue;
     }
-    if (ch === '}' && source[i + 1] === '}' && braceDepth > 0) {
-      braceDepth--;
-      i += 2;
-      continue;
-    }
-    if (ch === '>' && braceDepth === 0) {
+    if (ch === '>') {
       return i;
     }
     i++;
@@ -162,41 +157,8 @@ function scanOpeningTagAttribs(source: string, el: Element): Record<string, stri
       if (source[i] === quote) i++;
     } else if (source[i] === '{' && source[i + 1] === '{') {
       const valStart = i;
-      i += 2;
-      let innerQuote: string | null = null;
-      let depth = 0;
-      while (i < end) {
-        const ch = source[i]!;
-        if (innerQuote) {
-          if (ch === '\\') {
-            i += 2;
-            continue;
-          }
-          if (ch === innerQuote) innerQuote = null;
-          i++;
-          continue;
-        }
-        if (ch === '"' || ch === "'" || ch === '`') {
-          innerQuote = ch;
-          i++;
-          continue;
-        }
-        if (ch === '{') {
-          depth++;
-          i++;
-          continue;
-        }
-        if (ch === '}') {
-          if (depth === 0 && source[i + 1] === '}') {
-            i += 2;
-            break;
-          }
-          if (depth > 0) depth--;
-          i++;
-          continue;
-        }
-        i++;
-      }
+      const exprEnd = findInterpolationEnd(source, i);
+      i = exprEnd === -1 ? end : Math.min(end, exprEnd);
       result[name] = source.slice(valStart, i);
     } else {
       const valStart = i;
@@ -329,11 +291,20 @@ function collectWxsModuleNames(children: readonly ChildNode[]): Set<string> {
  * 2. Masks whitespace/angle-brackets/quotes/slashes inside unquoted `attr={{ expr }}` attributes with `_`
  *    so `htmlparser2` keeps the opening tag intact while preserving 100% identical UTF-16 offsets into `source`.
  */
-function maskWxmlForHtmlParser(source: string): string {
+function maskWxmlForHtmlParser(source: string, file: string, ctx: CompilationContext): string {
   let out = '';
   let i = 0;
 
   while (i < source.length) {
+    // Avoid interpreting comparisons or string literals as markup in text.
+    if (source.startsWith('{{', i)) {
+      const end = findInterpolationEnd(source, i);
+      if (end === -1) return out + source.slice(i);
+      out += source.slice(i, end).replace(/</g, '_');
+      i = end;
+      continue;
+    }
+
     if (source.startsWith('<!--', i)) {
       const endComment = source.indexOf('-->', i + 4);
       const next = endComment === -1 ? source.length : endComment + 3;
@@ -380,6 +351,18 @@ function maskWxmlForHtmlParser(source: string): string {
           break;
         }
 
+        if (source[i] === '/') {
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.UNSUPPORTED_TEMPLATE_SYNTAX,
+            severity: 'error',
+            blocking: true,
+            message: 'Unexpected slash inside opening tag',
+            span: { file, start: i, end: i + 1 },
+          });
+          out += ' ';
+          i++;
+          continue;
+        }
         const attrNameStart = i;
         while (i < source.length && !/[\s=/>]/.test(source[i]!)) i++;
         out += source.slice(attrNameStart, i);
@@ -409,41 +392,8 @@ function maskWxmlForHtmlParser(source: string): string {
           out += source.slice(qStart, i);
         } else if (q === '{' && source[i + 1] === '{') {
           const exprStart = i;
-          i += 2;
-          let innerQuote: string | null = null;
-          let depth = 0;
-          while (i < source.length) {
-            const ch = source[i]!;
-            if (innerQuote) {
-              if (ch === '\\') {
-                i += 2;
-                continue;
-              }
-              if (ch === innerQuote) innerQuote = null;
-              i++;
-              continue;
-            }
-            if (ch === '"' || ch === "'" || ch === '`') {
-              innerQuote = ch;
-              i++;
-              continue;
-            }
-            if (ch === '{') {
-              depth++;
-              i++;
-              continue;
-            }
-            if (ch === '}') {
-              if (depth === 0 && source[i + 1] === '}') {
-                i += 2;
-                break;
-              }
-              if (depth > 0) depth--;
-              i++;
-              continue;
-            }
-            i++;
-          }
+          const exprEnd = findInterpolationEnd(source, i);
+          i = exprEnd === -1 ? source.length : exprEnd;
           const rawExpr = source.slice(exprStart, i);
           out += rawExpr.replace(/[\s<>/"'=]/g, '_');
         } else {
@@ -471,7 +421,7 @@ function maskWxmlForHtmlParser(source: string): string {
 }
 
 export function parseWxml(source: string, file: string, ctx: CompilationContext): ParsedWxmlResult {
-  const maskedSource = maskWxmlForHtmlParser(source);
+  const maskedSource = maskWxmlForHtmlParser(source, file, ctx);
   const doc = parseDocument(maskedSource, {
     xmlMode: false,
     lowerCaseTags: false,
@@ -558,24 +508,10 @@ export function parseWxml(source: string, file: string, ctx: CompilationContext)
         };
       }
       if (hasAttr(el, 'is')) {
-        const name = el.attribs['is'] ?? '';
-        if (name.includes('{{')) {
-          ctx.addDiagnostic({
-            code: DiagnosticCodes.UNSUPPORTED_TEMPLATE_SYNTAX,
-            severity: 'error',
-            message: `Dynamic template "is=${name}" is not supported`,
-            span,
-            feature: 'template.dynamic-is',
-            blocking: true,
-          });
-          return {
-            id: createNodeId(file, span.start, 'unsupported'),
-            span,
-            kind: 'unsupported',
-            feature: 'dynamic-template-is',
-            children: [],
-          };
-        }
+        const name = attribs['is'] ?? '';
+        const selector = name.includes('{{')
+          ? extractExprFromAttr(name, span, ctx, wxsModuleNames)
+          : undefined;
         const rawData = attribs['data'];
         const dataExpr =
           rawData !== undefined
@@ -585,6 +521,7 @@ export function parseWxml(source: string, file: string, ctx: CompilationContext)
           id: createNodeId(file, span.start, 'template-call'),
           span,
           kind: 'template-call',
+          ...(selector ? { selector } : {}),
           name,
           ...(dataExpr !== undefined ? { data: dataExpr } : {}),
         };
@@ -628,7 +565,8 @@ export function parseWxml(source: string, file: string, ctx: CompilationContext)
         continue;
       }
 
-      const ev = parseEventName(attrName);
+      const worklet = /^worklet:(?:on|bind)?touchmove$/.test(attrName);
+      const ev = parseEventName(worklet ? 'bindtouchmove' : attrName);
       if (ev) {
         const rawHandler = (attrVal ?? '').trim();
         if (ev.mode === 'catch' && (rawHandler === '' || rawHandler === 'true')) {
@@ -676,6 +614,7 @@ export function parseWxml(source: string, file: string, ctx: CompilationContext)
         events.push({
           name: ev.eventName,
           handler,
+          ...(worklet ? { worklet: true } : {}),
           mode: ev.mode,
           capture: ev.capture,
           span,
@@ -774,7 +713,7 @@ export function parseWxml(source: string, file: string, ctx: CompilationContext)
       }
 
       if (isText(node)) {
-        const rawText = node.data;
+        const rawText = source.slice(span.start, span.end);
         if (!rawText.trim()) {
           // Pure structural whitespace between tags is ignored; preserve meaningful whitespace around expressions or words
           i++;
@@ -787,7 +726,13 @@ export function parseWxml(source: string, file: string, ctx: CompilationContext)
           i++;
           continue;
         }
-        const parts = buildSegments(trimmed, span, ctx, wxsModuleNames, true);
+        const parts = buildSegments(
+          trimmed,
+          { ...span, start: span.start + rawText.length - trimmedLeading.length },
+          ctx,
+          wxsModuleNames,
+          true,
+        );
         if (parts.length > 0) {
           out.push({
             id: createNodeId(file, span.start, 'text'),

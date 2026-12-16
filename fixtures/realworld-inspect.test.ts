@@ -23,7 +23,7 @@ function decodeVlq(segment: string): number[] {
   return values;
 }
 
-describe('Real-World MiniProgram Patterns, SourceMaps & Tier 1 Flag', () => {
+describe('Real-World MiniProgram Patterns, SourceMaps & native Flag', () => {
   it('emits valid V3 WXML->TSX source maps when emitSourceMaps is enabled', async () => {
     const res = await compile(
       {
@@ -73,7 +73,7 @@ describe('Real-World MiniProgram Patterns, SourceMaps & Tier 1 Flag', () => {
     expect(mappedSrcLines.has(2)).toBe(true);
   });
 
-  it('forwards React Navigation route.params to Page onLoad(options) and supports tier1: true option', async () => {
+  it('forwards React Navigation route.params to Page onLoad(options)', async () => {
     const fs = new MemoryVirtualFileSystem({
       'app.json': JSON.stringify({
         pages: ['pages/home/index', 'pages/order/index'],
@@ -107,13 +107,13 @@ describe('Real-World MiniProgram Patterns, SourceMaps & Tier 1 Flag', () => {
 
     const res = await compileProject(
       { root: 'shop-app', fs },
-      { migration: 'project', mode: 'strict', profile: 'expo', tier1: true },
+      { migration: 'project', mode: 'strict', profile: 'expo' },
     );
 
     expect(res.diagnostics.filter((d) => d.blocking || d.severity === 'error')).toEqual([]);
     expect(res.status).toBe('success');
     expect(res.manifest.dependencies).toMatchObject({
-      '@react-native-community/slider': '^4.5.0',
+      '@react-native-community/slider': '5.2.1',
       'react-native-mmkv': '^3.2.0',
     });
 

@@ -56,7 +56,7 @@ export async function generateTypesFile(
     propsEntries.push(`  children?: ReactNode;`);
     const namedSlots = component.contract.slots.filter((s) => s !== 'default');
     if (namedSlots.length > 0) {
-      const slotFields = namedSlots.map((s) => `${s}?: ReactNode`).join('; ');
+      const slotFields = namedSlots.map((s) => `${JSON.stringify(s)}?: ReactNode`).join('; ');
       propsEntries.push(`  slots?: { ${slotFields} };`);
     }
   }
@@ -115,6 +115,7 @@ export async function generateTypesFile(
   }
   lines.push('  };');
   lines.push('  styles: Styles;');
+  lines.push('  layoutWidth: number;');
   if (externalClasses.length > 0) {
     lines.push(`  externalStyles?: { ${externalStyleFields.join(' ')} };`);
   }
@@ -122,7 +123,7 @@ export async function generateTypesFile(
     lines.push('  children?: ReactNode;');
     const namedSlots = component.contract.slots.filter((s) => s !== 'default');
     if (namedSlots.length > 0) {
-      const slotFields = namedSlots.map((s) => `${s}?: ReactNode`).join('; ');
+      const slotFields = namedSlots.map((s) => `${JSON.stringify(s)}?: ReactNode`).join('; ');
       lines.push(`  slots?: { ${slotFields} };`);
     }
   }

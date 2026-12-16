@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Command } from 'commander';
+import { Command, CommanderError, Option } from 'commander';
 import {
   COMPILER_VERSION,
   CompilerInternalError,
@@ -11,17 +11,20 @@ import {
 } from '@weapp-convertor/core';
 import {
   compileDirectory,
+  createNodeCache,
+  verifyProject,
+  type VerifyOptions,
   inspectDirectory,
   watchDirectory,
+  reportWithConflicts,
   writeResult,
 } from '@weapp-convertor/node';
-import { startCompilerServer } from './serve.js';
 
 export interface CliFlags {
   output?: string;
   config?: string;
   migration?: CompileOptions['migration'];
-  mode?: CompileOptions['mode'];
+  strict?: boolean;
   stateMode?: CompileOptions['stateMode'];
   target?: CompileOptions['target'];
   profile?: CompileOptions['profile'];
@@ -31,7 +34,9 @@ export interface CliFlags {
   emitIr?: boolean;
   dryRun?: boolean;
   force?: boolean;
-  tier1?: boolean;
+  cache?: boolean;
+  verify?: boolean;
+  install?: boolean;
 }
 
 async function loadConfigFile(configPath: string | undefined): Promise<Partial<CompileOptions>> {
@@ -45,18 +50,17 @@ function mergeCliOptions(
   fileCfg: Partial<CompileOptions>,
   flags: CliFlags,
 ): Partial<CompileOptions> {
-  return {
+  return ConfigFileSchema.parse({
     ...fileCfg,
     ...(flags.migration !== undefined ? { migration: flags.migration } : {}),
-    ...(flags.mode !== undefined ? { mode: flags.mode } : {}),
+    ...(flags.strict ? { mode: 'strict' } : {}),
     ...(flags.stateMode !== undefined ? { stateMode: flags.stateMode } : {}),
     ...(flags.target !== undefined ? { target: flags.target } : {}),
     ...(flags.profile !== undefined ? { profile: flags.profile } : {}),
     ...(flags.rpxMode !== undefined ? { rpxMode: flags.rpxMode } : {}),
     ...(flags.fixedWidth !== undefined ? { fixedWidth: flags.fixedWidth } : {}),
     ...(flags.emitIr !== undefined ? { emitIR: flags.emitIr } : {}),
-    ...(flags.tier1 !== undefined ? { tier1: flags.tier1 } : {}),
-  };
+  }) as Partial<CompileOptions>;
 }
 
 function formatTextSummary(result: CompileResult, outputDir?: string): string {
@@ -73,6 +77,32 @@ function formatTextSummary(result: CompileResult, outputDir?: string): string {
   return `${lines.join('\n')}\n`;
 }
 
+function withCompileOptions(command: Command): Command {
+  return command
+    .option('-c, --config <file>', 'Path to JSON config file')
+    .option('--migration <mode>', 'Migration mode: view | component | project')
+    .option('--strict', 'Reject unresolved migration tasks')
+    .option('--no-cache', 'Disable stage cache')
+    .option('--state-mode <mode>', 'State lowering: auto | hooks | store')
+    .option('-t, --target <target>', 'Target platform backend (default: react-native)')
+    .option('--profile <profile>', 'Target profile: expo | bare | integration')
+    .option('--rpx-mode <mode>', 'RPX mode: responsive | fixed | prop')
+    .option('--fixed-width <px>', 'Fixed width in px when --rpx-mode fixed', Number)
+
+    .option('--emit-ir', 'Emit serialized IR files under migration/ir/');
+}
+
+async function waitForShutdown(close: () => Promise<void>) {
+  await new Promise<void>((resolve, reject) => {
+    const stop = () => {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+      void close().then(resolve, reject);
+    };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  });
+}
 export async function runCli(argv: string[]): Promise<number> {
   let exitCode = 0;
 
@@ -85,29 +115,26 @@ export async function runCli(argv: string[]): Promise<number> {
     .version(COMPILER_VERSION)
     .exitOverride();
 
-  program
-    .command('compile <input>')
-    .description('Compile a WXML view, component directory, or MiniProgram project')
-    .requiredOption('-o, --output <dir>', 'Output directory')
-    .option('-c, --config <file>', 'Path to JSON config file')
-    .option('--migration <mode>', 'Migration mode: view | component | project')
-    .option('--mode <strictness>', 'Strictness: strict | best-effort')
-    .option('--state-mode <mode>', 'State lowering: auto | hooks | store')
-    .option('-t, --target <target>', 'Target platform backend (default: react-native)')
-    .option('--profile <profile>', 'Target profile: expo | bare | integration')
-    .option('--rpx-mode <mode>', 'RPX mode: responsive | fixed | prop')
-    .option('--fixed-width <px>', 'Fixed width in px when --rpx-mode fixed', Number)
-    .option('--format <fmt>', 'Output format: text | json', 'text')
-    .option('--emit-ir', 'Emit serialized IR files under migration/ir/')
-    .option(
-      '--tier1',
-      'Enable official opt-in Tier 1 React Native native adapters (MMKV, picker, slider, location, media, clipboard, network)',
+  withCompileOptions(
+    program
+      .command('compile <input>')
+      .description('Compile a WXML view, component directory, or MiniProgram project')
+      .requiredOption('-o, --output <dir>', 'Output directory'),
+  )
+    .addOption(
+      new Option('--format <fmt>', 'Output format').choices(['text', 'json']).default('text'),
     )
+    .option('--verify', 'Verify the output after writing it')
+    .option('--install', 'Install output dependencies during verification')
     .option('--dry-run', 'Analyze and plan writes without modifying disk')
     .option('--force', 'Backup and overwrite manually modified generated files')
     .action(async (inputPath: string, flags: CliFlags) => {
       const fileCfg = await loadConfigFile(flags.config);
       const opts = mergeCliOptions(fileCfg, flags);
+      if (flags.install && !flags.verify) throw new Error('--install requires --verify');
+      if (flags.verify && flags.dryRun) throw new Error('--verify conflicts with --dry-run');
+      const cache = flags.cache === false || flags.dryRun ? undefined : createNodeCache();
+      if (cache) opts.cache = cache;
       const result = await compileDirectory(inputPath, opts);
 
       const writeSummary =
@@ -119,28 +146,45 @@ export async function runCli(argv: string[]): Promise<number> {
             })
           : null;
 
+      const conflicts = writeSummary?.conflicts.length ?? 0;
+      const verification =
+        writeSummary && flags.verify && !conflicts
+          ? await verifyProject(flags.output!, { install: !!flags.install, strict: !!flags.strict })
+          : undefined;
+      const report = reportWithConflicts(result.report, writeSummary?.conflicts ?? []);
+      if (verification) report.checks = verification.checks;
+      const status =
+        result.status === 'success' && (conflicts || verification?.ok === false)
+          ? 'partial'
+          : result.status;
       if (flags.format === 'json') {
         process.stdout.write(
-          `${JSON.stringify({ status: result.status, diagnostics: result.diagnostics, manifest: result.manifest, writeSummary }, null, 2)}\n`,
+          `${JSON.stringify({ status, diagnostics: result.diagnostics, manifest: result.manifest, report, writeSummary, verification, cache: await cache?.stats() }, null, 2)}\n`,
         );
       } else {
-        process.stdout.write(formatTextSummary(result, flags.output));
+        process.stdout.write(formatTextSummary({ ...result, status }, flags.output));
+        if (writeSummary && flags.dryRun) {
+          for (const [action, names] of Object.entries(writeSummary))
+            for (const name of names) process.stdout.write('  ' + action + '  ' + name + '\n');
+        }
+        if (conflicts)
+          process.stdout.write(
+            'Review migration/conflicts/ for ' + writeSummary!.conflicts.join(', ') + '\n',
+          );
+        if (verification) process.stdout.write(JSON.stringify(verification, null, 2) + '\n');
       }
 
-      exitCode = result.status === 'success' ? 0 : 1;
+      exitCode = status === 'success' ? 0 : 1;
     });
 
-  program
-    .command('inspect <input>')
-    .description('Inspect compatibility and diagnostics without writing output')
-    .option('-c, --config <file>', 'Path to JSON config file')
-    .option('--migration <mode>', 'Migration mode: view | component | project')
-    .option('--mode <strictness>', 'Strictness: strict | best-effort')
-    .option('--state-mode <mode>', 'State lowering: auto | hooks | store')
-    .option('-t, --target <target>', 'Target platform backend (default: react-native)')
-    .option('--profile <profile>', 'Target profile: expo | bare | integration')
-    .option('--tier1', 'Enable official opt-in Tier 1 React Native native adapters')
-    .option('--format <fmt>', 'Output format: text | json', 'text')
+  withCompileOptions(
+    program
+      .command('inspect <input>')
+      .description('Inspect compatibility and diagnostics without writing output'),
+  )
+    .addOption(
+      new Option('--format <fmt>', 'Output format').choices(['text', 'json']).default('text'),
+    )
     .action(async (inputPath: string, flags: CliFlags) => {
       const fileCfg = await loadConfigFile(flags.config);
       const opts = mergeCliOptions(fileCfg, flags);
@@ -148,7 +192,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
       if (flags.format === 'json') {
         process.stdout.write(
-          `${JSON.stringify({ status: result.status, hasBlockers, diagnostics: result.diagnostics, manifest: result.manifest }, null, 2)}\n`,
+          `${JSON.stringify({ status: result.status, hasBlockers, diagnostics: result.diagnostics, manifest: result.manifest, report: result.report }, null, 2)}\n`,
         );
       } else {
         process.stdout.write(formatTextSummary(result));
@@ -157,20 +201,17 @@ export async function runCli(argv: string[]): Promise<number> {
       exitCode = hasBlockers || result.status !== 'success' ? 1 : 0;
     });
 
-  program
-    .command('watch <input>')
-    .description('Watch MiniProgram source directory and recompile on changes')
-    .requiredOption('-o, --output <dir>', 'Output directory')
-    .option('-c, --config <file>', 'Path to JSON config file')
-    .option('--migration <mode>', 'Migration mode: view | component | project')
-    .option('--mode <strictness>', 'Strictness: strict | best-effort')
-    .option('--state-mode <mode>', 'State lowering: auto | hooks | store')
-    .option('--profile <profile>', 'Target profile: expo | bare | integration')
-    .option('--tier1', 'Enable official opt-in Tier 1 React Native native adapters')
+  withCompileOptions(
+    program
+      .command('watch <input>')
+      .description('Watch MiniProgram source directory and recompile on changes')
+      .requiredOption('-o, --output <dir>', 'Output directory'),
+  )
     .option('--force', 'Backup and overwrite manually modified generated files')
     .action(async (inputPath: string, flags: CliFlags) => {
       const fileCfg = await loadConfigFile(flags.config);
       const opts = mergeCliOptions(fileCfg, flags);
+      if (flags.cache !== false) opts.cache = createNodeCache();
       const controller = watchDirectory(
         inputPath,
         flags.output!,
@@ -179,7 +220,7 @@ export async function runCli(argv: string[]): Promise<number> {
         {
           onSuccess(result, summary) {
             process.stderr.write(
-              `[watch] status=${result.status} written=${summary?.written.length ?? 0} errors=${result.manifest.diagnosticCounts.error}\n`,
+              `[watch] status=${result.status} conflicts=${summary?.conflicts.length ?? 0} written=${summary?.written.length ?? 0} errors=${result.manifest.diagnosticCounts.error}\n`,
             );
           },
           onError(err) {
@@ -190,54 +231,32 @@ export async function runCli(argv: string[]): Promise<number> {
         },
       );
 
-      await new Promise<void>((resolve) => {
-        const stop = () => {
-          void controller.close().then(resolve);
-        };
-        process.on('SIGINT', stop);
-        process.on('SIGTERM', stop);
-      });
+      await waitForShutdown(() => controller.close());
     });
 
   program
-    .command('serve')
-    .description('Start local HTTP compiler service for Playground')
-    .option('-p, --port <port>', 'Port to listen on', Number, 4310)
-    .option('--token <token>', 'Optional local access token')
-    .action(async (flags: { port: number; token?: string }) => {
-      const server = startCompilerServer({
-        port: flags.port,
-        ...(flags.token ? { token: flags.token } : {}),
-      });
-      await new Promise<void>((resolve) => {
-        const stop = () => {
-          server.close(() => resolve());
-        };
-        process.on('SIGINT', stop);
-        process.on('SIGTERM', stop);
-      });
+    .command('verify <directory>')
+    .option('--install', 'Install dependencies first')
+    .option('--strict', 'Require all project checks and no blockers')
+    .addOption(new Option('--platform <name>').choices(['ios', 'android']))
+    .action(async (directory: string, opts: VerifyOptions) => {
+      const result = await verifyProject(directory, opts);
+      process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      exitCode = result.ok ? 0 : 1;
     });
-
+  const cache = program.command('cache');
+  for (const action of ['clean', 'stats']) {
+    cache.command(action).action(async () => {
+      process.stdout.write(
+        JSON.stringify(await createNodeCache().stats(action === 'clean'), null, 2) + '\n',
+      );
+    });
+  }
   try {
     await program.parseAsync(argv);
     return exitCode;
   } catch (err) {
-    if (
-      err &&
-      typeof err === 'object' &&
-      'code' in err &&
-      (err as { code?: string }).code === 'commander.helpDisplayed'
-    ) {
-      return 0;
-    }
-    if (
-      err &&
-      typeof err === 'object' &&
-      'code' in err &&
-      (err as { code?: string }).code === 'commander.version'
-    ) {
-      return 0;
-    }
+    if (err instanceof CommanderError) return err.exitCode === 0 ? 0 : 2;
     if (err instanceof CompilerInternalError) {
       process.stderr.write(`Internal error: ${err.message}\n`);
       return 3;

@@ -60,3 +60,15 @@ declare module 'less' {
 
   export default Less;
 }
+
+declare module 'less/lib/less/index.js' {
+  import type Less from 'less';
+  export default function createLess(
+    env: object,
+    managers: unknown[],
+    version: string,
+  ): typeof Less;
+}
+declare module 'less/lib/less/default-options.js' {
+  export default function defaultOptions(): object;
+}

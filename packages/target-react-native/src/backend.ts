@@ -1,8 +1,12 @@
+import { emitModules } from './modules.js';
 import { parse } from '@babel/parser';
+import * as t from '@babel/types';
 import {
   basenamePosix,
+  cachedStage,
   DiagnosticCodes,
   relativePosix,
+  resolveRelativePosix,
   toPascalCase,
   type CompilationContext,
   type ComponentIR,
@@ -86,34 +90,6 @@ async function emitSingleUnit(opts: {
     });
   }
 
-  const assetImports = new Map<string, string>();
-  const collectAssetPaths = (nodes: ComponentIR['template']): void => {
-    for (const n of nodes) {
-      if (n.kind === 'element') {
-        if (n.tag.toLowerCase() === 'image') {
-          const srcAttr = n.attrs.find((a) => a.name === 'src');
-          if (srcAttr?.value.kind === 'literal') {
-            const raw = String(srcAttr.value.value);
-            if (!/^https?:\/\//i.test(raw)) {
-              const resolved = ctx.resolvePath(component.source, raw, true);
-              const targetAsset = `src/generated/assets/${resolved}`;
-              const rel = relativePosix(outDir, targetAsset);
-              assetImports.set(resolved, rel.startsWith('.') ? rel : `./${rel}`);
-            }
-          }
-        }
-        collectAssetPaths(n.children);
-      } else if (n.kind === 'fragment' || n.kind === 'unsupported') {
-        collectAssetPaths(n.children);
-      } else if (n.kind === 'if') {
-        for (const b of n.branches) collectAssetPaths(b.body);
-      } else if (n.kind === 'for') {
-        collectAssetPaths(n.body);
-      }
-    }
-  };
-  collectAssetPaths(component.template);
-
   const hasSlots = component.contract.slots.length > 0;
   const needsDynamicLayoutProp = ctx.options.rpxMode === 'prop';
 
@@ -146,10 +122,27 @@ async function emitSingleUnit(opts: {
     ctx,
     runtimeRelDir,
     wxsImports,
-    assetImports,
+    outDir,
   });
 
-  for (const a of viewRes.usedAssets) usedAssets.add(a);
+  for (const asset of viewRes.usedAssets) {
+    if (await ctx.fs.exists(asset)) {
+      usedAssets.add(asset);
+      continue;
+    }
+    ctx.addDiagnostic({
+      code: DiagnosticCodes.UNRESOLVED_IMPORT,
+      severity: 'error',
+      blocking: true,
+      span: { file: component.source, start: 0, end: 0 },
+      feature: 'asset.local',
+      message: 'Local asset not found: ' + asset,
+    });
+    const rel = relativePosix(outDir, 'src/generated/assets/' + asset);
+    viewRes.code = viewRes.code.replace(/\brequire\((['"])(.*?)\1\)/g, (raw, _quote, spec) =>
+      spec === rel ? 'undefined' : raw,
+    );
+  }
   for (const h of viewRes.usedRuntimeHelpers) usedRuntimeTemplates.add(h);
   Object.assign(extraComponentDeps, viewRes.usedComponentDependencies);
 
@@ -206,6 +199,118 @@ async function emitSingleUnit(opts: {
   return files;
 }
 
+function emitManualAdapters(
+  files: GeneratedFile[],
+  apiCapabilities: Map<string, TargetApiCapability>,
+) {
+  for (const [name, cap] of apiCapabilities) {
+    if (!['manual', 'unsupported'].includes(cap.support)) continue;
+    const helper = 'manual' + toPascalCase(name.replace(/^wx\./, ''));
+    const path = 'src/custom/adapters/' + helper + '.ts';
+    files.push({
+      path,
+      kind: 'code',
+      content: `export function ${helper}(options?:{fail?:(error:{errMsg:string})=>void;complete?:(result:unknown)=>void;success?:(result:unknown)=>void;[key:string]:unknown},..._args:unknown[]):never|void{
+ const failure={errMsg:${JSON.stringify(name + ':fail implementation required')}};
+ try{
+  if(options?.fail)options.fail(failure);else throw new Error(failure.errMsg);
+ }finally{options?.complete?.(failure);}
+}
+`,
+    });
+  }
+}
+// Syntax and import checks share one parse per file, including on a failed parse.
+const syntaxCache = new WeakMap<GeneratedFile, { source: string; ast?: t.File; error?: unknown }>();
+function parseOutput(file: GeneratedFile) {
+  const source = String(file.content);
+  const cached = syntaxCache.get(file);
+  if (cached?.source === source) {
+    if (cached.ast) return cached.ast;
+    throw cached.error;
+  }
+  try {
+    const ast = parse(source, {
+      sourceType: 'module',
+      plugins: /\.[jt]sx$/.test(file.path) ? ['typescript', 'jsx'] : ['typescript'],
+    });
+    syntaxCache.set(file, { source, ast });
+    return ast;
+  } catch (error) {
+    syntaxCache.set(file, { source, error });
+    throw error;
+  }
+}
+
+export function checkImports(
+  files: GeneratedFile[],
+  ctx: CompilationContext,
+  assets: Set<string>,
+  dependencies: Record<string, string>,
+) {
+  const paths = new Set([
+    ...files.map((file) => file.path),
+    ...[...assets].map((a) => 'src/generated/assets/' + a),
+  ]);
+  const pkg = files.find((file) => file.path === 'package.json');
+  const declared = new Set(
+    pkg
+      ? Object.keys(JSON.parse(String(pkg.content)).dependencies ?? {})
+      : ['react', 'react-native', '@react-navigation/native', ...Object.keys(dependencies)],
+  );
+  for (const file of files) {
+    if (!/\.[jt]sx?$/.test(file.path) || typeof file.content !== 'string') continue;
+    let ast: t.File;
+    try {
+      ast = parseOutput(file);
+    } catch {
+      continue;
+    }
+    const imports: t.StringLiteral[] = [];
+    t.traverseFast(ast, (node) => {
+      if (
+        t.isImportDeclaration(node) ||
+        t.isExportNamedDeclaration(node) ||
+        t.isExportAllDeclaration(node) ||
+        t.isImportExpression(node)
+      ) {
+        if (t.isStringLiteral(node.source)) imports.push(node.source);
+      } else if (
+        t.isCallExpression(node) &&
+        t.isIdentifier(node.callee, { name: 'require' }) &&
+        t.isStringLiteral(node.arguments[0])
+      ) {
+        imports.push(node.arguments[0]);
+      }
+    });
+    for (const literal of imports) {
+      const spec = literal.value;
+      if (spec.startsWith('.')) {
+        const path = resolveRelativePosix(file.path, spec);
+        if (
+          ['', '.ts', '.tsx', '.js', '/index.ts', '/index.tsx'].some((ext) => paths.has(path + ext))
+        )
+          continue;
+      } else if (
+        declared.has(
+          spec
+            .split('/')
+            .slice(0, spec.startsWith('@') ? 2 : 1)
+            .join('/'),
+        )
+      )
+        continue;
+      ctx.addDiagnostic({
+        code: 'MP5001',
+        blocking: true,
+        severity: 'error',
+        feature: 'validate.imports',
+        span: { file: file.path, start: literal.start ?? 0, end: literal.end ?? 0 },
+        message: 'Unresolved generated import ' + spec + ' in ' + file.path,
+      });
+    }
+  }
+}
 export const reactNativeTarget: TargetBackend = {
   id: 'react-native',
   displayName: 'React Native (TSX / Expo / Bare)',
@@ -243,7 +348,7 @@ export const reactNativeTarget: TargetBackend = {
     }
 
     for (const tplId of [...usedRuntimeTemplates].sort()) {
-      const tpl = getRuntimeTemplate(tplId);
+      const tpl = getRuntimeTemplate(tplId, input.ctx.options.profile);
       files.push({
         path: tpl.targetPath,
         kind: 'code',
@@ -251,6 +356,13 @@ export const reactNativeTarget: TargetBackend = {
       });
     }
 
+    emitManualAdapters(files, apiCapabilities);
+    checkImports(
+      files,
+      input.ctx,
+      usedAssets,
+      Object.assign({}, ...Array.from(apiCapabilities.values(), (cap) => cap.dependencies)),
+    );
     return { files, sourceToTarget, apiCapabilities, usedAssets };
   },
 
@@ -268,24 +380,117 @@ export const reactNativeTarget: TargetBackend = {
     const rawFiles: GeneratedFile[] = [];
 
     for (const unit of units) {
-      const unitFiles = await emitSingleUnit({
-        component: unit.ir,
-        templatesMap: unit.templatesMap,
-        appStyles: project.appStyles,
-        outDir: unit.outDir,
-        runtimeRoot,
+      ctx.checkAborted();
+      const emitted = await cachedStage(
         ctx,
-        componentRules,
-        apiRules,
-        sourceToTarget,
-        usedRuntimeTemplates,
-        apiCaps: apiCapabilities,
-        usedAssets,
-        extraComponentDeps,
-      });
-      rawFiles.push(...unitFiles);
+        'rn-codegen',
+        [unit.ir, [...unit.templatesMap], project.appStyles, unit.outDir],
+        async (local) => {
+          const templates = new Set<RuntimeTemplateId>(),
+            assets = new Set<string>(),
+            caps = new Map<string, TargetApiCapability>();
+          const outputs: Record<string, string[]> = {},
+            deps: Record<string, string> = {};
+          const files = await emitSingleUnit({
+            component: unit.ir,
+            templatesMap: unit.templatesMap,
+            appStyles: project.appStyles,
+            outDir: unit.outDir,
+            runtimeRoot,
+            ctx: local,
+            componentRules,
+            apiRules,
+            sourceToTarget: outputs,
+            usedRuntimeTemplates: templates,
+            apiCaps: caps,
+            usedAssets: assets,
+            extraComponentDeps: deps,
+          });
+          return {
+            files,
+            templates: [...templates],
+            assets: [...assets],
+            caps: [...caps],
+            outputs,
+            deps,
+          };
+        },
+      );
+      rawFiles.push(...emitted.files);
+      for (const tpl of emitted.templates) usedRuntimeTemplates.add(tpl);
+      for (const asset of emitted.assets) usedAssets.add(asset);
+      Object.assign(sourceToTarget, emitted.outputs);
+      Object.assign(extraComponentDeps, emitted.deps);
+      for (const [name, cap] of emitted.caps)
+        apiCapabilities.set(name, {
+          ...cap,
+          count: cap.count + (apiCapabilities.get(name)?.count ?? 0),
+        });
     }
 
+    await emitModules(
+      input,
+      rawFiles,
+      usedRuntimeTemplates,
+      apiCapabilities,
+      sourceToTarget,
+      extraComponentDeps,
+    );
+    const placeholders = new Map<string, Map<string, string>>();
+    for (const { ir, templatesMap } of units) {
+      function walk(nodes: UiNode[]) {
+        for (const n of nodes) {
+          if (n.kind === 'element' && ir.config.componentFallbacks?.[n.tag] === '__custom__') {
+            const name = toPascalCase(n.tag);
+            const fields = placeholders.get(name) ?? new Map<string, string>();
+            for (const a of n.attrs) {
+              if (['class', 'style', 'slot'].includes(a.name)) continue;
+              const type = a.value.kind === 'literal' ? typeof a.value.value : 'unknown';
+              fields.set(
+                a.name,
+                fields.has(a.name) && fields.get(a.name) !== type ? 'unknown' : type,
+              );
+            }
+            for (const e of n.events)
+              fields.set('on' + toPascalCase(e.name), '(detail:unknown)=>void');
+            placeholders.set(name, fields);
+            const key = ir.source.replace(/\.wxml$/, '.json');
+            const path = 'src/custom/components/' + name + '.tsx';
+            if (!outputsFor(key).includes(path)) outputsFor(key).push(path);
+          }
+          if ('children' in n) walk(n.children);
+          else if (n.kind === 'for') walk(n.body);
+          else if (n.kind === 'if') for (const branch of n.branches) walk(branch.body);
+        }
+      }
+      function outputsFor(key: string) {
+        return (sourceToTarget[key] ??= []);
+      }
+      walk(ir.template);
+      for (const nodes of templatesMap.values()) walk(nodes);
+    }
+    for (const [name, fields] of placeholders) {
+      rawFiles.push({
+        path: 'src/custom/components/' + name + '.tsx',
+        kind: 'code',
+        content: `import type {ReactNode} from 'react';
+import {View,Text,type ViewProps} from 'react-native';
+export interface ${name}Props {
+  children?:ReactNode;
+  slots?:Record<string,ReactNode>;
+  style?:ViewProps['style'];
+  [name:string]:unknown;
+  ${[...fields]
+    .filter(([k]) => !['children', 'slots', 'style'].includes(k))
+    .map(([key, type]) => JSON.stringify(key) + '?:' + type + ';')
+    .join('\n')}
+}
+export default function ${name}({children,slots,style}:${name}Props){
+ return <View style={style}>{__DEV__ && <Text>Implement ${name}</Text>}{slots&&Object.values(slots)}{children}</View>;
+}
+`,
+      });
+    }
     const seenPaths = new Set<string>();
     const files: GeneratedFile[] = [];
     for (const f of rawFiles) {
@@ -296,13 +501,23 @@ export const reactNativeTarget: TargetBackend = {
     }
 
     for (const tplId of [...usedRuntimeTemplates].sort()) {
-      const tpl = getRuntimeTemplate(tplId);
+      const tpl = getRuntimeTemplate(tplId, input.ctx.options.profile);
       if (!seenPaths.has(tpl.targetPath)) {
         seenPaths.add(tpl.targetPath);
         files.push({
           path: tpl.targetPath,
           kind: 'code',
-          content: tpl.content,
+          content:
+            tplId === 'adapters/app'
+              ? `import {createContext,useContext} from 'react';
+import type {appStore} from '../../app/appStore';
+export const AppContext=createContext<typeof appStore|null>(null);
+export function useAppInstance(){
+ const store=useContext(AppContext);
+ if(!store)throw new Error('AppProvider missing');
+ return store;
+}`
+              : tpl.content,
         });
       }
     }
@@ -335,7 +550,6 @@ export const reactNativeTarget: TargetBackend = {
       const scaffoldFiles = await generateProjectScaffold({
         projectName,
         appConfig: project.appConfig,
-        ...(project.appScript ? { appScript: project.appScript } : {}),
         components: project.components,
         extraDependencies: extraDeps,
         extraPermissions,
@@ -344,6 +558,13 @@ export const reactNativeTarget: TargetBackend = {
       files.push(...scaffoldFiles);
     }
 
+    emitManualAdapters(files, apiCapabilities);
+    checkImports(
+      files,
+      input.ctx,
+      usedAssets,
+      Object.assign({}, ...Array.from(apiCapabilities.values(), (cap) => cap.dependencies)),
+    );
     return { files, sourceToTarget, apiCapabilities, usedAssets };
   },
 
@@ -362,13 +583,7 @@ export const reactNativeTarget: TargetBackend = {
     }
 
     try {
-      parse(file.content, {
-        sourceType: 'module',
-        plugins:
-          file.path.endsWith('.tsx') || file.path.endsWith('.jsx')
-            ? ['typescript', 'jsx']
-            : ['typescript'],
-      });
+      parseOutput(file);
     } catch (err) {
       ctx.addDiagnostic({
         code: DiagnosticCodes.OUTPUT_TYPECHECK_FAILED,

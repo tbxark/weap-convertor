@@ -367,7 +367,8 @@ function analyzeMethodBody(
         if (
           t.isMemberExpression(callee) &&
           t.isIdentifier(callee.object) &&
-          wxAliases.has(callee.object.name)
+          wxAliases.has(callee.object.name) &&
+          !p.scope.getBinding(callee.object.name)
         ) {
           if (callee.computed) {
             ctx.addDiagnostic({
@@ -599,10 +600,21 @@ function analyzeMethodBody(
 }
 
 export function analyzeScript(source: string, file: string, ctx: CompilationContext): ScriptIR {
-  const ast = parse(source, {
-    sourceType: 'unambiguous',
-    plugins: ['typescript'],
-  });
+  let ast: t.File;
+  try {
+    ast = parse(source, { sourceType: 'unambiguous', plugins: ['typescript'] });
+  } catch (error) {
+    const pos = (error as { pos?: number }).pos ?? 0;
+    ctx.addDiagnostic({
+      code: DiagnosticCodes.UNSUPPORTED_REGISTRATION,
+      severity: 'error',
+      blocking: true,
+      feature: 'script.parse',
+      message: 'Invalid script: ' + (error instanceof Error ? error.message : String(error)),
+      span: { file, start: pos, end: Math.min(source.length, pos + 1) },
+    });
+    ast = t.file(t.program([]));
+  }
 
   const imports: ScriptImportIR[] = [];
   const wxAliases = new Set<string>(['wx']);
@@ -618,11 +630,11 @@ export function analyzeScript(source: string, file: string, ctx: CompilationCont
     ImportDeclaration(p) {
       const specifiers = p.node.specifiers.map((s) => s.local.name);
       const rawSource = p.node.source.value;
-      const aliasedSource = applyResolveAlias(rawSource, ctx.options.resolveAlias).matched
+      const aliasedSource = applyResolveAlias(rawSource, ctx.aliases).matched
         ? ctx.resolvePath(file, rawSource, false)
         : rawSource;
       for (const s of p.node.specifiers) {
-        importBindingSource.set(s.local.name, aliasedSource);
+        importBindingSource.set(s.local.name, rawSource);
       }
       imports.push({
         source: aliasedSource,
@@ -640,13 +652,13 @@ export function analyzeScript(source: string, file: string, ctx: CompilationCont
         t.isStringLiteral(p.node.init.arguments[0])
       ) {
         const rawSrc = p.node.init.arguments[0].value;
-        const src = applyResolveAlias(rawSrc, ctx.options.resolveAlias).matched
+        const src = applyResolveAlias(rawSrc, ctx.aliases).matched
           ? ctx.resolvePath(file, rawSrc, false)
           : rawSrc;
         const specifiers: string[] = [];
         if (t.isIdentifier(p.node.id)) {
           specifiers.push(p.node.id.name);
-          importBindingSource.set(p.node.id.name, src);
+          importBindingSource.set(p.node.id.name, rawSrc);
         } else if (t.isObjectPattern(p.node.id)) {
           for (const prop of p.node.id.properties) {
             if (t.isObjectProperty(prop) && t.isIdentifier(prop.value)) {
@@ -1367,6 +1379,7 @@ export function analyzeScript(source: string, file: string, ctx: CompilationCont
   return {
     registration,
     original: ast,
+    source: file,
     state,
     properties,
     methods,

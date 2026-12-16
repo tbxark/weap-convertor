@@ -1,17 +1,18 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { rolldown } from 'rolldown';
 import path from 'node:path';
+import os from 'node:os';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
-const require = createRequire(import.meta.url);
 const ROOT = process.cwd();
 const CLI_BIN = path.join(ROOT, 'apps/cli/dist/bin.js');
 const MP_EXAMPLE = path.join(ROOT, 'examples/miniprogram');
-const RN_OUT = path.join(ROOT, 'examples/react-native/generated-smoke');
-const SPEC_SRC = path.join(ROOT, 'examples/react-native/spec-mp-tmp');
-const SPEC_OUT = path.join(ROOT, 'examples/react-native/generated-smoke-spec');
+const TEMP = await fs.mkdtemp(path.join(os.tmpdir(), 'weapp-e2e-'));
+const RN_OUT = path.join(TEMP, 'generated-smoke');
+const SPEC_SRC = path.join(TEMP, 'spec-mp');
+const SPEC_OUT = path.join(TEMP, 'generated-smoke-spec');
 const TSC_BIN = path.join(ROOT, 'examples/react-native/node_modules/.bin/tsc');
 
 async function walkFiles(dir) {
@@ -77,12 +78,6 @@ async function verifyBundleImports(outDir) {
 }
 
 async function verifyHeadlessBundle(outDir) {
-  const vitePkg = require.resolve(
-    path.join(ROOT, 'apps/playground/node_modules/vite/package.json'),
-  );
-  const rolldownPath = createRequire(vitePkg).resolve('rolldown');
-  const { rolldown } = await import(rolldownPath);
-
   const assetStubPlugin = {
     name: 'rn-asset-stub',
     load(id) {
@@ -93,9 +88,14 @@ async function verifyHeadlessBundle(outDir) {
     },
   };
 
+  const pkg = JSON.parse(await fs.readFile(path.join(outDir, 'package.json'), 'utf8'));
   const bundle = await rolldown({
-    input: path.join(outDir, 'App.tsx'),
+    input: path.join(outDir, pkg.main),
     external: (id) =>
+      Object.keys(pkg.dependencies).some((dep) => id === dep || id.startsWith(dep + '/')) ||
+      id === 'expo' ||
+      id === 'expo-file-system/legacy' ||
+      id === 'react-native-fs' ||
       id === 'react' ||
       id.startsWith('react/') ||
       id === 'react-native' ||
@@ -114,7 +114,7 @@ async function verifyHeadlessBundle(outDir) {
   }
 }
 
-async function runRnTypecheckCompile(sourceDir, outDir) {
+async function runRnTypecheckCompile(sourceDir, outDir, profile = 'expo') {
   await fs.rm(outDir, { recursive: true, force: true });
   const { stdout } = await execFileAsync(
     process.execPath,
@@ -125,21 +125,44 @@ async function runRnTypecheckCompile(sourceDir, outDir) {
       '--migration',
       'project',
       '--profile',
-      'expo',
+      profile,
       '-o',
       outDir,
       '--format',
       'json',
     ],
     { cwd: ROOT },
-  );
+  ).catch((err) => {
+    if (err.code === 1 && sourceDir === SPEC_SRC && err.stdout) return err;
+    throw err;
+  });
 
   const summary = JSON.parse(stdout);
-  if (summary.status !== 'success') {
+  if (
+    sourceDir === SPEC_SRC
+      ? summary.status !== 'partial' ||
+        summary.diagnostics
+          .filter((d) => d.blocking)
+          .map((d) => d.feature)
+          .join() !== 'config.externalComponent'
+      : summary.status !== 'success'
+  ) {
     console.error(`E2E compile failed for ${sourceDir}:`, summary);
-    process.exit(1);
+    throw new Error('Unexpected compilation status: ' + summary.status);
   }
 
+  if (sourceDir === SPEC_SRC) {
+    for (const dep of [
+      'react-native-gesture-handler',
+      'react-native-reanimated',
+      'react-native-worklets',
+    ]) {
+      if (
+        !JSON.parse(await fs.readFile(path.join(outDir, 'package.json'), 'utf8')).dependencies[dep]
+      )
+        throw new Error('Missing ' + dep);
+    }
+  }
   // Symlink examples/react-native/node_modules so real tsc typechecks against RN + React 19 + React Navigation 7
   await fs.symlink(
     path.join(ROOT, 'examples/react-native/node_modules'),
@@ -148,6 +171,13 @@ async function runRnTypecheckCompile(sourceDir, outDir) {
   );
 
   try {
+    // The harness installs React Native and React Navigation. Expo is external to the headless bundle.
+    if (profile === 'expo') {
+      await fs.writeFile(
+        path.join(outDir, 'src/custom/expo.d.ts'),
+        "declare module 'expo' { export function registerRootComponent(app: import('react').ComponentType): void; }",
+      );
+    }
     await verifyBundleImports(outDir);
     await verifyHeadlessBundle(outDir);
     await execFileAsync(TSC_BIN, ['--noEmit', '-p', path.join(outDir, 'tsconfig.json')], {
@@ -158,19 +188,30 @@ async function runRnTypecheckCompile(sourceDir, outDir) {
   }
 }
 
-await runRnTypecheckCompile(MP_EXAMPLE, RN_OUT);
-
-// Second E2E fixture exercising WXML/Config/Component/WXS spec features under strict RN TypeScript
-await fs.rm(SPEC_SRC, { recursive: true, force: true });
 try {
+  await runRnTypecheckCompile(MP_EXAMPLE, RN_OUT);
+  await runRnTypecheckCompile(MP_EXAMPLE, RN_OUT, 'bare');
+
+  // Second E2E fixture exercising WXML/Config/Component/WXS spec features under strict RN TypeScript
+
   await fs.mkdir(path.join(SPEC_SRC, 'pages/home'), { recursive: true });
+  await fs.writeFile(
+    path.join(SPEC_SRC, 'stack.wxml'),
+    '<view style="padding:20rpx;"><navigator url="/pages/home/index">Go</navigator><input disabled="false" maxlength="4"/></view>',
+  );
   await fs.mkdir(path.join(SPEC_SRC, 'components/field'), { recursive: true });
   await fs.mkdir(path.join(SPEC_SRC, 'utils'), { recursive: true });
+  await fs.writeFile(
+    path.join(SPEC_SRC, 'app.js'),
+    "import {inc} from './utils/price'; App({globalData:{count:0},onLaunch(){this.globalData.count=inc(1)},onShow(){},onHide(){},getCount(){return this.globalData.count}})",
+  );
+  await fs.writeFile(path.join(SPEC_SRC, 'utils/tax.js'), 'module.exports = {value:1}');
+  await fs.writeFile(path.join(SPEC_SRC, 'utils/price.js'), 'export function inc(n){return n+1}');
 
   await fs.writeFile(
     path.join(SPEC_SRC, 'app.json'),
     JSON.stringify({
-      pages: ['pages/home/index'],
+      pages: ['pages/home/index', 'stack'],
       entryPagePath: 'pages/home/index',
       resolveAlias: { '@utils/*': 'utils/*', '~/*': '/*' },
       window: { navigationStyle: 'custom' },
@@ -187,7 +228,7 @@ try {
   );
   await fs.writeFile(
     path.join(SPEC_SRC, 'components/field/index.wxml'),
-    `<view class="box custom-class"><text>{{name}}: {{value}} ({{count}})</text></view>`,
+    `<view class="box custom-class"><slot name="header"/><slot/><text>{{name}}: {{value}} ({{count}})</text></view>`,
   );
   await fs.writeFile(
     path.join(SPEC_SRC, 'components/field/index.wxss'),
@@ -220,8 +261,13 @@ try {
   await fs.writeFile(
     path.join(SPEC_SRC, 'pages/home/index.wxml'),
     `<wxs module="m">var s = require('@utils/shared.wxs'); module.exports = { fmt: s.fmt };</wxs>
+    <view animation="{{motion}}"/>\n    <view worklet:touchmove="drag" style="transform:translate({{x}}px,{{y}}px)"/>
+    <view class="panel {{isActive?'on':''}}"/>
+    <template name="row"><text>{{title}}</text></template>
+    <template name="other"><text>{{title}}</text></template>
+    <template is="{{ isActive ? 'row' : 'other' }}" data="{{ title: draft }}"/>
     <view hidden={{ isHidden }} let:label="{{ user.profile.name }}" class:active="{{ isActive }}" style:background-color="#fff">
-      <field-box custom-class="ext-cls" count="{{count}}" />
+      <field-box custom-class="ext-cls" count="{{count}}"><text slot="header">Header</text><text>Content</text></field-box>
       <van-btn type="primary" bindtap="inc">Go</van-btn>
       <input model:value="{{ draft }}" placeholder="Type" />
       <progress percent="{{ count * 10 }}" show-info="true" />
@@ -234,13 +280,17 @@ try {
   );
   await fs.writeFile(
     path.join(SPEC_SRC, 'pages/home/index.wxss'),
-    `.active { border-width: 2rpx; } .ext-cls { margin-top: 8rpx; }`,
+    `@keyframes pulse{from{opacity:0}to{opacity:1}}
+    .panel{--gap:10px;display:flex;gap:var(--gap);width:calc(90vw - 12rpx);height:20vh;animation:pulse 1s linear infinite;transition:opacity 200ms ease}
+    .panel.on{opacity:0.5}
+    @media (min-width:600px){.panel{padding:8px}}
+    .active { border-width: 2rpx; } .ext-cls { margin-top: 8rpx; }`,
   );
   await fs.writeFile(
     path.join(SPEC_SRC, 'pages/home/index.js'),
-    `Component({
+    `import {inc} from '../../utils/price'; function nextValue(n){return inc(n+1)} Component({
       data: {
-        isHidden: false,
+        motion:{}, x:0,y:0,isHidden: false,
         isActive: true,
         count: 1,
         draft: '',
@@ -248,7 +298,9 @@ try {
         user: { profile: { name: 'Ada' } }
       },
       methods: {
-        onLoad() {},
+        play(){const a=wx.createAnimation({duration:320});a.opacity(1).translateY(8).step().rotate(45).step();this.setData({motion:a.export()});},\n        drag(e){'worklet';this.setData({x:e.touches[0].clientX,y:e.touches[0].clientY});},
+        async onLoad() { await Promise.resolve(); this.setData({count:nextValue(getApp().getCount())+require("../../utils/tax").value}); },
+        onShow(){},onHide(){},onReady(){},
         onPullDownRefresh() {},
         onChecks() {},
         onRadio() {},
@@ -261,8 +313,17 @@ try {
   );
 
   await runRnTypecheckCompile(SPEC_SRC, SPEC_OUT);
+  const home = path.join(SPEC_SRC, 'pages/home/index.js');
+  await fs.writeFile(
+    home,
+    (await fs.readFile(home, 'utf8')).replace(
+      'async onLoad',
+      'locate(){wx.getLocation({});wx.chooseImage({});wx.setClipboardData({data:"test"});wx.getFileSystemManager(); const dir=wx.env.USER_DATA_PATH;},async onLoad',
+    ),
+  );
+  await runRnTypecheckCompile(SPEC_SRC, SPEC_OUT, 'bare');
 } finally {
-  await fs.rm(SPEC_SRC, { recursive: true, force: true });
+  await fs.rm(TEMP, { recursive: true, force: true });
 }
 
 console.log('E2E passed: compiled projects generated and passed strict RN TypeScript typecheck.');

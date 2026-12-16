@@ -29,7 +29,10 @@ function toMdUrl(refPath) {
 
 function toLocalRelPath(mdPath) {
   const prefix = '/miniprogram/dev/reference/';
-  return mdPath.startsWith(prefix) ? mdPath.slice(prefix.length) : mdPath.replace(/^\/+/, '');
+  if (!mdPath.startsWith(prefix) || !mdPath.endsWith('.md') || mdPath.split('/').includes('..')) {
+    throw new Error('Invalid reference path: ' + mdPath);
+  }
+  return mdPath.slice(prefix.length);
 }
 
 const indexHtml = await fetchText(ENTRY_URL);

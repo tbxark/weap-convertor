@@ -203,7 +203,8 @@ export function analyzeTemplateScope(
           break;
         }
         case 'template-call': {
-          templateCalls.add(node.name);
+          templateCalls.add(node.selector ? '*' : node.name);
+          scanExpr(node.selector, boundLocals, wxsModules, freeVars, wxsUsed);
           scanExpr(node.data, boundLocals, wxsModules, freeVars, wxsUsed);
           break;
         }

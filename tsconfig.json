@@ -1,16 +1,41 @@
 {
   "files": [],
   "references": [
-    { "path": "packages/core" },
-    { "path": "packages/compiler-template" },
-    { "path": "packages/compiler-script" },
-    { "path": "packages/compiler-style" },
-    { "path": "packages/compiler-config" },
-    { "path": "packages/compiler-wxs" },
-    { "path": "packages/runtime" },
-    { "path": "packages/target-react-native" },
-    { "path": "packages/compiler" },
-    { "path": "packages/node" },
-    { "path": "apps/cli" }
+    {
+      "path": "packages/core"
+    },
+    {
+      "path": "packages/compiler-template"
+    },
+    {
+      "path": "packages/compiler-script"
+    },
+    {
+      "path": "packages/compiler-style"
+    },
+    {
+      "path": "packages/compiler-config"
+    },
+    {
+      "path": "packages/compiler-wxs"
+    },
+    {
+      "path": "packages/runtime"
+    },
+    {
+      "path": "packages/target-react-native"
+    },
+    {
+      "path": "packages/compiler"
+    },
+    {
+      "path": "packages/node"
+    },
+    {
+      "path": "apps/cli"
+    },
+    {
+      "path": "packages/host-browser"
+    }
   ]
 }

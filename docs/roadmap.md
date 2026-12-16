@@ -1,50 +1,20 @@
-# Roadmap
+# 后续维护计划
 
-Current version: **`0.0.1`** (MIT) — kept pinned at `0.0.1` across all workspace packages and `COMPILER_VERSION`.  
-Scope: React Native is the sole production target for the current cycle (the `TargetBackend` plugin SPI remains preserved for external extensions).
+已确认的架构选择见[决策记录](decisions.md)，当前实现和未验收部分见[审查记录](review.md)。
 
----
+## 优先验证真实宿主
 
-## M6.1 — RN Runtime Verification & GitHub CI
+- 为 Expo 和 Bare 各维护一套可安装的示例，补充 Metro、Android、iOS 构建以及设备测试。
+- 用同一套样例覆盖启动、登录、导航、媒体权限、文件传输、取消和网络中断。记录系统版本、权限状态和实际回调顺序。
+- 对常用页面建立截图和交互回归基线，优先覆盖动态样式、嵌套插槽、动画、滚动与拖动冲突。
 
-**Goal:** Ensure generated React Native code does not just typecheck, but renders cleanly, handles state/events accurately, and verifies bundle imports in automated CI.
+## 继续缩小人工处理范围
 
-- [x] **RN Runtime Verification Harness**
-  - Added [fixtures/rn-runtime.test.ts](../fixtures/rn-runtime.test.ts) and [packages/runtime/src/runtime.test.ts](../packages/runtime/src/runtime.test.ts) verifying rendered JSX, `WxmlEvent` + `dataset` casing, `wx:for` keyed & non-array updates, `InstanceStore` sync reads / `setData` callbacks / `observers` / `propertyObservers(newVal, oldVal)`, `pureDataPattern`, `externalClasses`, `:host` styles, and Tier 0 components.
-- [x] **Static Bundle Import & RN Typecheck E2E**
-  - Extended [scripts/test-e2e.mjs](../scripts/test-e2e.mjs) beyond `tsc --noEmit` to verify every relative module/asset `require(...)` & `import` resolves cleanly and every external package import is declared in `package.json`, alongside real RN 0.89 + React 19 `tsc --noEmit`.
-  - Optional macOS iOS Simulator / Android Emulator smoke checklists remain manual for release verification.
-- [x] **GitHub Actions CI Workflow (`.github/workflows/ci.yml`)**
-  - Added [.github/workflows/ci.yml](../.github/workflows/ci.yml) running `pnpm lint`, `pnpm format:check`, `pnpm build`, `pnpm typecheck`, `pnpm check:boundaries`, `pnpm test`, and `pnpm test:e2e`.
+- 根据真实项目的报告，按阻塞级别和受影响单元数安排组件及 API 映射。新增规则应附输入样例、可编译输出及无法转换时的诊断测试。
+- 扩展动态模块、类型推断与复杂 CSS 子集。对无法确定行为的写法保留可定位的任务。
+- 逐步将仍依赖 RN 的样式归一化移入目标层，持续运行模块边界检查。
 
----
+## 工程可靠性
 
-## M6.2 — Tiered Capabilities, Real Benchmark & DX
-
-**Goal:** Expand practical MiniProgram coverage with strict dependency hygiene and validate against realistic codebases.
-
-- [x] **Tier 0 Built-ins (Zero Extra Native Dependencies)**
-  - Components: `progress`, `checkbox` / `checkbox-group`, `radio` / `radio-group`, `rich-text` node-array & safe inline-tag renderer (`components/tier0.tsx`).
-  - APIs: `wx.uploadFile` / `wx.downloadFile` (fetch + `FormData` + `AbortController` task adapter in `adapters/transfer.ts`).
-- [x] **Tier 1 Optional Native Adapters & Plugins (Opt-In Dependencies)**
-  - Added official opt-in `createReactNativeTier1Plugin()` (`@weapp-convertor/target-react-native` / `@weapp-convertor/compiler`) injecting `dependencies` & Expo `app.json` permissions **only when used**:
-    - Sync storage (`wx.getStorageSync` / `setStorageSync` / `removeStorageSync` -> MMKV provider)
-    - UI pickers/controls (`slider`, `picker`, `picker-view`, `picker-view-column`)
-    - Device capabilities (`wx.setClipboardData` / `getClipboardData`, `wx.getLocation`, `wx.chooseImage` / `chooseMedia`, `wx.getNetworkType` / `onNetworkStatusChange`)
-- [x] **Multi-Feature Benchmark & Performance Gates**
-  - Added [fixtures/benchmark.test.ts](../fixtures/benchmark.test.ts) covering `subPackages`, `tabBar`, `behaviors`, `observers`, `wxs`, `:host`, `model:*`, Tier 0 widgets, and `wx.uploadFile` while enforcing warm single-component compile `< 200ms` and `100`-component project compile `< 10s`.
-- [x] **Playground Enhancements (`apps/playground`)**
-  - Kept Playground focused as an interactive code, IR, and diagnostic inspector.
-  - Added pure-TS one-click **Export ZIP** archive download in [apps/playground/src/zip.ts](../apps/playground/src/zip.ts).
-
----
-
-## M6.3 — Single-Package CLI Distribution
-
-**Goal:** Ship a zero-friction standalone CLI package without exposing internal workspace package churn.
-
-- [x] **Bundled `weapp-convertor` CLI Package**
-  - Marked internal `@weapp-convertor/*` workspace packages `"private": true`.
-  - Bundled the CLI + compiler pipeline via [build-cli-package.mjs](../scripts/build-cli-package.mjs) (`rolldown`) into a single publishable `weapp-convertor` npm package under `dist/weapp-convertor` supporting `npx weapp-convertor` / `pnpm dlx weapp-convertor` (`--version`, `compile`, `inspect`, `watch`, `serve`, `--tier1`), keeping native/preprocessor runtime deps (`less`, `sass`, `postcss`, `@babel/*`, `htmlparser2`) cleanly externalized.
-- [x] **Tarball & Clean-Room Smoke Tests**
-  - Added [test-tarball.mjs](../scripts/test-tarball.mjs) verifying `npm pack` tarball extraction and CLI execution (`--version`, `inspect`, `compile`, `--tier1`, `serve`) inside an isolated temp directory on CI.
+- 对大项目测量冷编译、缓存命中、依赖变更以及浏览器内存消耗。
+- 补充并发写入和中途故障的恢复测试，验证未提交清单时仍能保留手工修改。

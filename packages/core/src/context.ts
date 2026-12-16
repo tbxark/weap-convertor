@@ -1,4 +1,10 @@
-import type { CompileOptions, VirtualFileSystem } from './contracts.js';
+import type {
+  CompileOptions,
+  DependencyRule,
+  VirtualFileSystem,
+  PreprocessorRule,
+  StylePropertyRule,
+} from './contracts.js';
 import { createDiagnostic, sortDiagnostics, type Diagnostic } from './diagnostics.js';
 import { resolveProjectPath } from './path.js';
 import { SymbolAllocator } from './symbols.js';
@@ -10,8 +16,11 @@ export const UPSTREAM_REF = 'nervjs/taro@c2f66b7678ab8bfe46c00fda70626fc8ae75aad
 export interface CompilationContext {
   readonly options: CompileOptions;
   readonly fs: VirtualFileSystem;
+  readonly dependencyRules: Map<string, DependencyRule>;
   readonly allocator: SymbolAllocator;
-  readonly cache: Map<string, unknown>;
+  readonly preprocessors: Map<string, PreprocessorRule>;
+  readonly stylePropertyRules: Map<string, StylePropertyRule>;
+  readonly aliases: Readonly<Record<string, string>> | undefined;
   addDiagnostic(diag: Diagnostic): void;
   getDiagnostics(): Diagnostic[];
   checkAborted(): void;
@@ -28,7 +37,7 @@ export function createCompilationContext(
 ): CompilationContext {
   const effectiveFs = fs ?? options.fs ?? new MemoryVirtualFileSystem();
   const allocator = new SymbolAllocator();
-  const cache = new Map<string, unknown>();
+
   const diagnostics: Diagnostic[] = [];
   let activeAliases: Readonly<Record<string, string>> | undefined = options.resolveAlias;
   let activeMiniprogramRoot: string | undefined = options.miniprogramRoot;
@@ -37,7 +46,12 @@ export function createCompilationContext(
     options,
     fs: effectiveFs,
     allocator,
-    cache,
+    dependencyRules: new Map(),
+    preprocessors: new Map(),
+    stylePropertyRules: new Map(),
+    get aliases() {
+      return activeAliases;
+    },
     addDiagnostic(diag: Diagnostic) {
       diagnostics.push(createDiagnostic(diag));
     },
@@ -51,7 +65,7 @@ export function createCompilationContext(
     },
     configurePathResolution(aliases, miniprogramRoot) {
       activeAliases = aliases ? { ...aliases, ...options.resolveAlias } : options.resolveAlias;
-      activeMiniprogramRoot = miniprogramRoot ?? options.miniprogramRoot;
+      activeMiniprogramRoot = miniprogramRoot ?? activeMiniprogramRoot;
     },
     resolvePath(fromFile: string, rawRef: string, relativeByDefault = false) {
       return resolveProjectPath(fromFile, rawRef, {

@@ -353,6 +353,7 @@ async function resolveWxmlIncludesAndImports(
         new Set(),
         dependencies,
       );
+      visitedIncludes.delete(target);
       for (const [k, v] of incTemplates) {
         if (!allTemplates.has(k)) allTemplates.set(k, v);
       }
@@ -507,7 +508,7 @@ export async function linkComponent(opts: {
     ctx,
     localTemplates,
     templatesMap,
-    new Set(),
+    new Set([normWxml]),
     new Set(),
     dependencies,
   );
@@ -515,12 +516,13 @@ export async function linkComponent(opts: {
   // Compile WXS modules
   const wxsModules: WxsModuleIR[] = [];
   const seenWxsModules = new Set<string>();
+  const emittedDeps = new Set<string>();
   for (const wNode of parsed.wxsNodes) {
-    if (!wNode.module) {
+    if (!t.isValidIdentifier(wNode.module)) {
       ctx.addDiagnostic({
         code: DiagnosticCodes.WXS_UNRESOLVED_MODULE,
         severity: 'error',
-        message: '<wxs> tag missing required "module" attribute',
+        message: '<wxs> requires a valid module identifier',
         span: wNode.span,
         feature: 'wxs.module',
         blocking: true,
@@ -575,66 +577,68 @@ export async function linkComponent(opts: {
       wNode.module,
       wxsSource,
       wxsFile,
-      `src/generated/wxs/${name}_${wNode.module}.ts`,
+      `src/generated/wxs/${id}_${wNode.module}.ts`,
       ctx,
     );
     wxsModules.push(compiledWxs);
 
-    const wxsQueue = [...compiledWxs.dependencies];
-    const emittedDeps = new Set<string>([wxsFile]);
-    while (wxsQueue.length > 0) {
-      const depFile = wxsQueue.shift()!;
-      if (emittedDeps.has(depFile)) continue;
-      emittedDeps.add(depFile);
-      if (!(await ctx.fs.exists(depFile))) {
+    const visiting = new Set<string>([wxsFile]);
+    const visit = async (from: string, dep: string): Promise<void> => {
+      ctx.checkAborted();
+      dependencies.push({ kind: 'wxs', from, to: dep, span: wNode.span });
+      if (visiting.has(dep)) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.CIRCULAR_DEPENDENCY,
+          severity: 'error',
+          blocking: true,
+          message: 'Circular WXS dependency detected at "' + dep + '"',
+          span: wNode.span,
+          feature: 'wxs.require',
+        });
+        return;
+      }
+      if (emittedDeps.has(dep)) return;
+      if (!(await ctx.fs.exists(dep))) {
         ctx.addDiagnostic({
           code: DiagnosticCodes.WXS_UNRESOLVED_MODULE,
           severity: 'error',
-          message: `Required WXS dependency not found: "${depFile}"`,
+          blocking: true,
+          message: 'Required WXS dependency not found: "' + dep + '"',
           span: wNode.span,
           feature: 'wxs.require',
-          blocking: true,
         });
-        continue;
+        return;
       }
-      dependencies.push({ kind: 'wxs', from: wxsFile, to: depFile, span: wNode.span });
-      const depSource = await ctx.fs.readText(depFile);
-      const depMod = await compileWxsModule(
-        `__dep_${emittedDeps.size}`,
-        depSource,
-        depFile,
-        getWxsDependencyTargetFile(depFile),
+      visiting.add(dep);
+      const module = await compileWxsModule(
+        '__dep_' + emittedDeps.size,
+        await ctx.fs.readText(dep),
+        dep,
+        getWxsDependencyTargetFile(dep),
         ctx,
-        new Set([wxsFile]),
       );
-      wxsModules.push({ ...depMod, isDependency: true });
-      for (const nested of depMod.dependencies) {
-        if (nested === wxsFile) {
-          ctx.addDiagnostic({
-            code: DiagnosticCodes.CIRCULAR_DEPENDENCY,
-            severity: 'error',
-            message: `Circular WXS dependency detected at "${nested}"`,
-            span: wNode.span,
-            feature: 'wxs.require',
-            blocking: true,
-          });
-          continue;
-        }
-        if (!emittedDeps.has(nested)) wxsQueue.push(nested);
-      }
-    }
+      wxsModules.push({ ...module, isDependency: true });
+      emittedDeps.add(dep);
+      for (const child of module.dependencies) await visit(dep, child);
+      visiting.delete(dep);
+    };
+    for (const dep of compiledWxs.dependencies) await visit(wxsFile, dep);
   }
 
-  const wxsNameSet = new Set(wxsModules.map((w) => w.moduleName));
+  const wxsNameSet = new Set(wxsModules.filter((w) => !w.isDependency).map((w) => w.moduleName));
   const scopeSummary = analyzeTemplateScope(template, wxsNameSet);
   if (scopeSummary.templateCalls.length > 0) {
     const extraHandlers = new Set(scopeSummary.handlers);
     const extraSlots = new Set(scopeSummary.slots);
     const extraWxs = new Set(scopeSummary.wxsUsed);
-    for (const tplName of scopeSummary.templateCalls) {
+    const pending = new Set(
+      scopeSummary.templateCalls.includes('*') ? templatesMap.keys() : scopeSummary.templateCalls,
+    );
+    for (const tplName of pending) {
       const tplBody = templatesMap.get(tplName);
       if (!tplBody) continue;
       const subScope = analyzeTemplateScope(tplBody, wxsNameSet);
+      for (const nested of subScope.templateCalls) pending.add(nested);
       for (const h of subScope.handlers) extraHandlers.add(h);
       for (const s of subScope.slots) extraSlots.add(s);
       for (const w of subScope.wxsUsed) extraWxs.add(w);
@@ -650,10 +654,18 @@ export async function linkComponent(opts: {
     for (const node of nodes) {
       if (node.kind === 'element') {
         const tag = node.tag.toLowerCase();
+        const target = config.usingComponents[node.tag] ?? config.usingComponents[tag];
+        if (typeof target === 'string')
+          dependencies.push({ kind: 'component', from: normWxml, to: target, span: node.span });
         for (const ev of node.events) {
           let evType = 'WxmlEvent';
           if ((tag === 'input' || tag === 'textarea') && ev.name === 'input') {
             evType = 'WxmlEvent<{ value: string }>';
+          } else if (
+            (tag === 'slider' || tag === 'picker') &&
+            (ev.name === 'change' || ev.name === 'changing')
+          ) {
+            evType = 'WxmlEvent<{ value: number }>';
           } else if (tag === 'switch' && ev.name === 'change') {
             evType = 'WxmlEvent<{ value: boolean }>';
           } else if (tag === 'checkbox-group' && ev.name === 'change') {
@@ -679,6 +691,7 @@ export async function linkComponent(opts: {
     }
   };
   scanHandlerEvents(template);
+  for (const body of templatesMap.values()) scanHandlerEvents(body);
 
   // Build symbols & contract
   const symbols: SymbolInfo[] = [];

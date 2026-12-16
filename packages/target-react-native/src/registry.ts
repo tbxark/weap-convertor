@@ -225,7 +225,7 @@ export const BUILTIN_COMPONENT_RULES: Record<string, ComponentRule> = {
   progress: {
     tag: 'progress',
     rnComponent: 'WxProgress',
-    importFrom: '__runtime__/components/tier0',
+    importFrom: '__runtime__/components/controls',
     propMap: {
       id: 'nativeID',
       percent: 'percent',
@@ -244,14 +244,14 @@ export const BUILTIN_COMPONENT_RULES: Record<string, ComponentRule> = {
   'checkbox-group': {
     tag: 'checkbox-group',
     rnComponent: 'WxCheckboxGroup',
-    importFrom: '__runtime__/components/tier0',
+    importFrom: '__runtime__/components/controls',
     propMap: { id: 'nativeID' },
     eventMap: { change: 'onChange' },
   },
   checkbox: {
     tag: 'checkbox',
     rnComponent: 'WxCheckbox',
-    importFrom: '__runtime__/components/tier0',
+    importFrom: '__runtime__/components/controls',
     propMap: {
       id: 'nativeID',
       value: 'value',
@@ -264,14 +264,14 @@ export const BUILTIN_COMPONENT_RULES: Record<string, ComponentRule> = {
   'radio-group': {
     tag: 'radio-group',
     rnComponent: 'WxRadioGroup',
-    importFrom: '__runtime__/components/tier0',
+    importFrom: '__runtime__/components/controls',
     propMap: { id: 'nativeID' },
     eventMap: { change: 'onChange' },
   },
   radio: {
     tag: 'radio',
     rnComponent: 'WxRadio',
-    importFrom: '__runtime__/components/tier0',
+    importFrom: '__runtime__/components/controls',
     propMap: {
       id: 'nativeID',
       value: 'value',
@@ -284,7 +284,7 @@ export const BUILTIN_COMPONENT_RULES: Record<string, ComponentRule> = {
   'rich-text': {
     tag: 'rich-text',
     rnComponent: 'WxRichText',
-    importFrom: '__runtime__/components/tier0',
+    importFrom: '__runtime__/components/controls',
     propMap: {
       id: 'nativeID',
       nodes: 'nodes',
@@ -519,21 +519,21 @@ export const BUILTIN_API_RULES: Record<string, ApiRule> = {
     name: 'wx.getLocation',
     support: 'manual',
     capabilities: ['location'],
-    dependencies: { 'expo-location': '~18.0.0' },
+    dependencies: {},
     note: 'Configure location provider and native permissions',
   },
   'wx.chooseImage': {
     name: 'wx.chooseImage',
     support: 'manual',
     capabilities: ['media.picker'],
-    dependencies: { 'expo-image-picker': '~16.0.0' },
+    dependencies: {},
     note: 'Configure image picker provider and media permissions',
   },
   'wx.chooseMedia': {
     name: 'wx.chooseMedia',
     support: 'manual',
     capabilities: ['media.picker'],
-    dependencies: { 'expo-image-picker': '~16.0.0' },
+    dependencies: {},
     note: 'Configure media picker provider and media permissions',
   },
 };

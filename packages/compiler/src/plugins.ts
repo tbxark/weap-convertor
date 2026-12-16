@@ -15,9 +15,7 @@ import {
 export class PluginRegistry {
   readonly targetBackends = new Map<string, TargetBackend>();
   readonly componentRules = new Map<string, ComponentRule>();
-  readonly stylePropertyRules = new Map<string, StylePropertyRule>();
   readonly apiRules = new Map<string, ApiRule>();
-  readonly preprocessors = new Map<string, PreprocessorRule>();
   readonly passes: Record<
     'normalize' | 'analyze' | 'lower',
     Array<{ plugin: string; pass: CompilerPass }>
@@ -62,6 +60,9 @@ export class PluginRegistry {
       }
 
       const api: PluginApi = {
+        registerDependency(rule) {
+          ctx.dependencyRules.set(rule.source, rule);
+        },
         registerTarget: (backend: TargetBackend, opts?: OverrideOptions) => {
           if (this.targetBackends.has(backend.id) && !opts?.override) {
             ctx.addDiagnostic({
@@ -89,7 +90,7 @@ export class PluginRegistry {
           this.componentRules.set(rule.tag, rule);
         },
         registerStyleProperty: (rule: StylePropertyRule) => {
-          this.stylePropertyRules.set(rule.property, rule);
+          ctx.stylePropertyRules.set(rule.property.toLowerCase(), rule);
         },
         registerApi: (rule: ApiRule, opts?: OverrideOptions) => {
           if (this.apiRules.has(rule.name) && !opts?.override) {
@@ -105,7 +106,7 @@ export class PluginRegistry {
           this.apiRules.set(rule.name, rule);
         },
         registerPreprocessor: (rule: PreprocessorRule) => {
-          this.preprocessors.set(rule.extension.toLowerCase(), rule);
+          ctx.preprocessors.set(rule.extension.toLowerCase().replace(/^\.?/, '.'), rule);
         },
         addPass: (stage, pass) => {
           this.passes[stage].push({ plugin: plugin.name, pass });

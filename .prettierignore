@@ -4,4 +4,3 @@ pnpm-lock.yaml
 fixtures/**/expected
 examples/react-native
 refs
-SPEC.md
