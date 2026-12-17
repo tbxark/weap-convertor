@@ -244,16 +244,22 @@ function attrValueToTsExpr(
     if (part.kind === 'literal') {
       pendingRaw += part.value;
     } else {
-      quasis.push(t.templateElement({ raw: pendingRaw, cooked: pendingRaw }, false));
+      quasis.push(
+        t.templateElement({ raw: escapeTemplateRaw(pendingRaw), cooked: pendingRaw }, false),
+      );
       pendingRaw = '';
       expressions.push(exprToTsAst(part.value, boundLocals, wxsModules));
     }
   }
-  quasis.push(t.templateElement({ raw: pendingRaw, cooked: pendingRaw }, true));
+  quasis.push(t.templateElement({ raw: escapeTemplateRaw(pendingRaw), cooked: pendingRaw }, true));
   return t.templateLiteral(quasis, expressions);
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
+
+function escapeTemplateRaw(str: string): string {
+  return str.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${');
+}
 
 /**
  * Text interpolations that may skip the WXML text helper: loop indexes and string or number data
@@ -300,15 +306,15 @@ function inlineStyleDeclToAst(
   decl: StyleDeclarationIR,
   ctx: CompilationContext,
 ): t.ObjectProperty | null {
+  if (decl.property.startsWith('__')) return null;
   let valExpr: t.Expression | null = null;
   if (decl.value.kind === 'number') {
     if (decl.value.unit === 'rpx') {
+      const fixedW = ctx.options.fixedWidth ?? ctx.options.designWidth;
       valExpr =
         ctx.options.rpxMode === 'fixed'
           ? t.numericLiteral(
-              Number(
-                ((decl.value.value * ctx.options.fixedWidth!) / ctx.options.designWidth).toFixed(2),
-              ),
+              Number(((decl.value.value * fixedW) / ctx.options.designWidth).toFixed(2)),
             )
           : t.binaryExpression(
               '/',
@@ -342,7 +348,48 @@ function inlineStyleDeclToAst(
       t.binaryExpression('*', width, t.numericLiteral(rpx / ctx.options.designWidth + vw / 100)),
     );
   } else if (decl.value.kind === 'unsupported' && decl.property === 'transform') {
-    valExpr = t.valueToNode(JSON.parse(decl.value.raw));
+    try {
+      const parsed = JSON.parse(decl.value.raw) as unknown;
+      if (Array.isArray(parsed)) {
+        const items: t.Expression[] = [];
+        const fixedW = ctx.options.fixedWidth ?? ctx.options.designWidth;
+        for (const rawItem of parsed) {
+          if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+          const entries = Object.entries(rawItem as Record<string, unknown>);
+          if (entries.some(([k]) => k.startsWith('__weappTranslatePct'))) continue;
+          const objProps: t.ObjectProperty[] = [];
+          for (const [k, v] of entries) {
+            if (
+              v &&
+              typeof v === 'object' &&
+              !Array.isArray(v) &&
+              '__weappRpx' in v &&
+              typeof (v as { __weappRpx?: unknown }).__weappRpx === 'number'
+            ) {
+              const rpxVal = (v as { __weappRpx: number }).__weappRpx;
+              const numExpr =
+                ctx.options.rpxMode === 'fixed'
+                  ? t.numericLiteral(
+                      Number(((rpxVal * fixedW) / ctx.options.designWidth).toFixed(2)),
+                    )
+                  : t.binaryExpression(
+                      '/',
+                      t.binaryExpression('*', t.numericLiteral(rpxVal), t.identifier('layoutWidth')),
+                      t.numericLiteral(ctx.options.designWidth),
+                    );
+              objProps.push(t.objectProperty(t.identifier(k), numExpr));
+            } else {
+              objProps.push(t.objectProperty(t.identifier(k), t.valueToNode(v)));
+            }
+          }
+          if (objProps.length > 0) items.push(t.objectExpression(objProps));
+        }
+        if (items.length === 0) return null;
+        valExpr = t.arrayExpression(items);
+      }
+    } catch {
+      return null;
+    }
   } else if (decl.value.kind === 'percent') {
     valExpr = t.stringLiteral(`${decl.value.value}%`);
   } else if (decl.value.kind === 'string') {
@@ -593,6 +640,147 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     return [t.jsxExpressionContainer(iife)];
   }
 
+  function convertForNode(
+    node: Extract<UiNode, { kind: 'for' }>,
+    boundLocals: ReadonlySet<string>,
+    insideTextContext: boolean,
+    wrapBody?: (bodyItems: t.JSXElement['children'], keyExpr: t.Expression) => t.Expression,
+  ): t.JSXElement['children'] {
+    const nextLocals = new Set(boundLocals);
+    nextLocals.add(node.item);
+    nextLocals.add(node.index);
+    const indexes = new Set(numericLocals.get(boundLocals));
+    indexes.delete(node.item);
+    if (node.index !== node.item) indexes.add(node.index);
+    numericLocals.set(nextLocals, indexes);
+    const srcExpr = exprToTsAst(node.source, boundLocals, wxsModules);
+    const isNonArrayLiteral =
+      t.isNumericLiteral(node.source.ast) ||
+      t.isObjectExpression(node.source.ast) ||
+      t.isStringLiteral(node.source.ast);
+    const rootHintName = t.isIdentifier(node.source.ast) ? node.source.ast.name : null;
+    const rootHintType = rootHintName
+      ? (component.contract.dataFields.find((f) => f.name === rootHintName)?.type ??
+        component.contract.props.find((p) => p.name === rootHintName)?.type)
+      : undefined;
+    const useEntriesHelper =
+      isNonArrayLiteral ||
+      rootHintType === 'number' ||
+      rootHintType === 'string' ||
+      rootHintType === 'object' ||
+      (rootHintType !== undefined &&
+        (rootHintType.startsWith('Record<') ||
+          (rootHintType.trim().startsWith('{') && !rootHintType.trim().endsWith('[]'))));
+
+    const bodyItems = convertNodesToJsxList(node.body, nextLocals, insideTextContext);
+    const keyExpr = buildKeyExpr(node.key, node.item, node.index);
+
+    const itemParam = t.identifier(node.item);
+    const indexParam = t.identifier(node.index);
+    if (useEntriesHelper) {
+      usedRuntimeWxmlHelpers.add('toWxmlEntries');
+      const entriesCall = t.callExpression(t.identifier('toWxmlEntries'), [srcExpr]);
+      const safeEntriesKey =
+        node.key.kind === 'index' ? keyExpr : t.callExpression(t.identifier('String'), [keyExpr]);
+      const entriesBodyExpr = wrapBody
+        ? wrapBody(bodyItems, safeEntriesKey)
+        : wrapSingleOrFragment(bodyItems, safeEntriesKey);
+      const mapCb = t.arrowFunctionExpression(
+        [t.arrayPattern([itemParam, indexParam])],
+        entriesBodyExpr,
+      );
+      const mapCall = t.callExpression(t.memberExpression(entriesCall, t.identifier('map')), [
+        mapCb,
+      ]);
+      return [trackSpan(t.jsxExpressionContainer(mapCall), node.span)];
+    }
+    const bodyExpr = wrapBody
+      ? wrapBody(bodyItems, keyExpr)
+      : wrapSingleOrFragment(bodyItems, keyExpr);
+    const guardedSrc = arraySource(srcExpr, node.source.raw);
+    const mapCb = t.arrowFunctionExpression([itemParam, indexParam], bodyExpr);
+    const mapCall = t.callExpression(t.memberExpression(guardedSrc, t.identifier('map')), [mapCb]);
+    return [trackSpan(t.jsxExpressionContainer(mapCall), node.span)];
+  }
+
+  function wrapGridCell(
+    cellChildren: t.JSXElement['children'],
+    cellStyleKey: string,
+    keyExpr?: t.Expression,
+  ): t.JSXElement {
+    usedRnImports.add('View');
+    const attrs: t.JSXAttribute[] = [];
+    if (keyExpr) {
+      attrs.push(t.jsxAttribute(t.jsxIdentifier('key'), t.jsxExpressionContainer(keyExpr)));
+    }
+    attrs.push(
+      t.jsxAttribute(
+        t.jsxIdentifier('style'),
+        t.jsxExpressionContainer(
+          t.memberExpression(t.identifier('styles'), t.identifier(cellStyleKey)),
+        ),
+      ),
+    );
+    return t.jsxElement(
+      t.jsxOpeningElement(t.jsxIdentifier('View'), attrs, false),
+      t.jsxClosingElement(t.jsxIdentifier('View')),
+      cellChildren,
+    );
+  }
+
+  function renderGridChildren(
+    nodes: readonly UiNode[],
+    boundLocals: ReadonlySet<string>,
+    insideTextContext: boolean,
+    cellStyleKey: string,
+  ): t.JSXElement['children'] {
+    const out: t.JSXElement['children'] = [];
+    for (const child of nodes) {
+      if (child.kind === 'fragment') {
+        const inner = wrapWithLetBindings(child.letBindings, boundLocals, (innerLocals) =>
+          renderGridChildren(child.children, innerLocals, insideTextContext, cellStyleKey),
+        );
+        out.push(...inner);
+        continue;
+      }
+      if (child.kind === 'if') {
+        let currentExpr: t.Expression = t.nullLiteral();
+        for (let i = child.branches.length - 1; i >= 0; i--) {
+          const branch = child.branches[i]!;
+          const branchItems = renderGridChildren(
+            branch.body,
+            boundLocals,
+            insideTextContext,
+            cellStyleKey,
+          );
+          const branchExpr = wrapSingleOrFragment(branchItems);
+          if (branch.test === null) {
+            currentExpr = branchExpr;
+          } else {
+            const testExpr = exprToTsAst(branch.test, boundLocals, wxsModules);
+            currentExpr = t.conditionalExpression(testExpr, branchExpr, currentExpr);
+          }
+        }
+        out.push(trackSpan(t.jsxExpressionContainer(currentExpr), child.span));
+        continue;
+      }
+      if (child.kind === 'for') {
+        out.push(
+          ...convertForNode(child, boundLocals, insideTextContext, (bodyItems, keyExpr) =>
+            wrapGridCell(bodyItems, cellStyleKey, keyExpr),
+          ),
+        );
+        continue;
+      }
+      const rendered = convertSingleNode(child, boundLocals, insideTextContext);
+      for (const item of rendered) {
+        if (t.isJSXText(item) && !item.value.trim()) continue;
+        out.push(wrapGridCell([item], cellStyleKey));
+      }
+    }
+    return out;
+  }
+
   function convertSingleNode(
     node: UiNode,
     boundLocals: ReadonlySet<string>,
@@ -616,6 +804,23 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
               ),
             ),
           );
+          const clamp = styleBuckets.get(inheritedKeys[0]!)?.textClamp;
+          if (clamp) {
+            textAttrs.push(
+              t.jsxAttribute(
+                t.jsxIdentifier('numberOfLines'),
+                t.jsxExpressionContainer(t.numericLiteral(clamp.numberOfLines)),
+              ),
+            );
+            if (clamp.ellipsizeMode) {
+              textAttrs.push(
+                t.jsxAttribute(
+                  t.jsxIdentifier('ellipsizeMode'),
+                  t.stringLiteral(clamp.ellipsizeMode),
+                ),
+              );
+            }
+          }
         }
         return [
           trackSpan(
@@ -653,59 +858,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       }
 
       case 'for': {
-        const nextLocals = new Set(boundLocals);
-        nextLocals.add(node.item);
-        nextLocals.add(node.index);
-        const indexes = new Set(numericLocals.get(boundLocals));
-        indexes.delete(node.item);
-        if (node.index !== node.item) indexes.add(node.index);
-        numericLocals.set(nextLocals, indexes);
-        const srcExpr = exprToTsAst(node.source, boundLocals, wxsModules);
-        const isNonArrayLiteral =
-          t.isNumericLiteral(node.source.ast) ||
-          t.isObjectExpression(node.source.ast) ||
-          t.isStringLiteral(node.source.ast);
-        const rootHintName = t.isIdentifier(node.source.ast) ? node.source.ast.name : null;
-        const rootHintType = rootHintName
-          ? (component.contract.dataFields.find((f) => f.name === rootHintName)?.type ??
-            component.contract.props.find((p) => p.name === rootHintName)?.type)
-          : undefined;
-        const useEntriesHelper =
-          isNonArrayLiteral ||
-          rootHintType === 'number' ||
-          rootHintType === 'string' ||
-          rootHintType === 'object' ||
-          (rootHintType !== undefined && rootHintType.startsWith('Record<'));
-
-        const bodyItems = convertNodesToJsxList(node.body, nextLocals, insideTextContext);
-        const keyExpr = buildKeyExpr(node.key, node.item, node.index);
-
-        const itemParam = t.identifier(node.item);
-        const indexParam = t.identifier(node.index);
-        if (useEntriesHelper) {
-          usedRuntimeWxmlHelpers.add('toWxmlEntries');
-          const entriesCall = t.callExpression(t.identifier('toWxmlEntries'), [srcExpr]);
-          const safeEntriesKey =
-            node.key.kind === 'index'
-              ? keyExpr
-              : t.callExpression(t.identifier('String'), [keyExpr]);
-          const entriesBodyExpr = wrapSingleOrFragment(bodyItems, safeEntriesKey);
-          const mapCb = t.arrowFunctionExpression(
-            [t.arrayPattern([itemParam, indexParam])],
-            entriesBodyExpr,
-          );
-          const mapCall = t.callExpression(t.memberExpression(entriesCall, t.identifier('map')), [
-            mapCb,
-          ]);
-          return [trackSpan(t.jsxExpressionContainer(mapCall), node.span)];
-        }
-        const bodyExpr = wrapSingleOrFragment(bodyItems, keyExpr);
-        const guardedSrc = arraySource(srcExpr, node.source.raw);
-        const mapCb = t.arrowFunctionExpression([itemParam, indexParam], bodyExpr);
-        const mapCall = t.callExpression(t.memberExpression(guardedSrc, t.identifier('map')), [
-          mapCb,
-        ]);
-        return [trackSpan(t.jsxExpressionContainer(mapCall), node.span)];
+        return convertForNode(node, boundLocals, insideTextContext);
       }
 
       case 'slot': {
@@ -794,8 +947,10 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         const lookup = t.callExpression(t.identifier('lookupTemplate'), [
           exprToTsAst(node.selector, boundLocals, wxsModules),
         ]);
+        const selectedParam = t.identifier('SelectedTemplate');
+        selectedParam.typeAnnotation = t.tsTypeAnnotation(t.tsAnyKeyword());
         const render = t.arrowFunctionExpression(
-          [t.identifier('SelectedTemplate')],
+          [selectedParam],
           t.conditionalExpression(
             t.identifier('SelectedTemplate'),
             element('SelectedTemplate'),
@@ -846,7 +1001,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
   function convertElementNode(
     node: Extract<UiNode, { kind: 'element' }>,
     boundLocals: ReadonlySet<string>,
-    parentTextContext: boolean,
+    _parentTextContext: boolean,
   ): t.JSXElement {
     const tagLower = node.tag.toLowerCase();
 
@@ -909,6 +1064,91 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       );
     }
 
+    // Upgrade built-in container/form elements to runtime wrappers only when advanced features are used.
+    let activeRule: ComponentRule = rule;
+    if (!customTarget) {
+      if (
+        tagLower === 'scroll-view' &&
+        (node.attrs.some((a) =>
+          ['refresher-enabled', 'refresher-triggered', 'lower-threshold'].includes(a.name),
+        ) ||
+          node.events.some((e) => e.name === 'refresherrefresh' || e.name === 'scrolltolower'))
+      ) {
+        activeRule = {
+          ...activeRule,
+          rnComponent: 'WxScrollView',
+          importFrom: '__runtime__/components/controls',
+          propMap: {
+            ...activeRule.propMap,
+            'refresher-enabled': 'refresherEnabled',
+            'refresher-triggered': 'refresherTriggered',
+            'lower-threshold': 'lowerThreshold',
+          },
+          eventMap: {
+            ...activeRule.eventMap,
+            refresherrefresh: 'onRefresherRefresh',
+            scrolltolower: 'onScrollToLower',
+          },
+        };
+      } else if (
+        tagLower === 'swiper' &&
+        (node.attrs.some((a) => a.name === 'current') ||
+          node.events.some((e) => e.name === 'change'))
+      ) {
+        const { defaultProps: _omitDefaultProps, ...restRule } = activeRule;
+        activeRule = {
+          ...restRule,
+          rnComponent: 'WxSwiper',
+          importFrom: '__runtime__/components/controls',
+          propMap: { ...activeRule.propMap, current: 'current' },
+          eventMap: { ...activeRule.eventMap, change: 'onChange' },
+        };
+      } else if (
+        (tagLower === 'image' || tagLower === 'cover-image') &&
+        node.attrs.some(
+          (a) =>
+            a.name === 'mode' &&
+            (a.value.kind !== 'literal' ||
+              a.value.value === 'widthFix' ||
+              a.value.value === 'heightFix'),
+        )
+      ) {
+        activeRule = {
+          ...activeRule,
+          rnComponent: 'WxImage',
+          importFrom: '__runtime__/components/controls',
+        };
+      } else if (
+        tagLower === 'form' &&
+        node.events.some((e) => e.name === 'submit' || e.name === 'reset')
+      ) {
+        activeRule = {
+          ...activeRule,
+          rnComponent: 'WxForm',
+          importFrom: '__runtime__/components/controls',
+          eventMap: { ...activeRule.eventMap, submit: 'onSubmit', reset: 'onReset' },
+        };
+      } else if (tagLower === 'button' && node.attrs.some((a) => a.name === 'form-type')) {
+        activeRule = {
+          ...activeRule,
+          rnComponent: 'WxFormButton',
+          importFrom: '__runtime__/components/controls',
+          propMap: { ...activeRule.propMap, 'form-type': 'formType', loading: 'loading' },
+        };
+      } else if (
+        (tagLower === 'input' || tagLower === 'textarea') &&
+        node.attrs.some((a) => a.name === 'name')
+      ) {
+        activeRule = {
+          ...activeRule,
+          rnComponent: 'WxFormTextInput',
+          importFrom: '__runtime__/components/controls',
+          propMap: { ...activeRule.propMap, name: 'fieldName' },
+        };
+      }
+    }
+    rule = activeRule;
+
     const isStubbedBuiltin =
       Boolean(customTarget) &&
       Boolean(fallback || opts.pluginComponentRules?.get(node.tag)) &&
@@ -959,6 +1199,9 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     }
     const datasetEntries: t.ObjectProperty[] = [];
     const inlineStyleProps: t.ObjectProperty[] = [];
+    const dynamicInlineStyleExprs: t.Expression[] = [];
+    const textStyleAcceptingTag =
+      tagLower === 'text' || tagLower === 'input' || tagLower === 'textarea';
     const conditionalClassStyleExprs: t.Expression[] = [];
     const externalClassExprs: t.Expression[] = [];
     const modelBindings: Array<{
@@ -970,6 +1213,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     let hiddenExpr: t.Expression | undefined;
     let animation: t.Expression | undefined;
     let dynamicClassAttr: AttributeIR | undefined;
+    let buttonLoadingExpr: t.Expression | undefined;
 
     for (const attr of node.attrs) {
       if (attr.name === 'slot') continue;
@@ -1067,13 +1311,14 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         if (drag) continue;
         if (attr.value.kind === 'literal') {
           const decls = parseInlineStyleDeclarations(String(attr.value.value), attr.span, ctx);
-          const filtered =
-            tagLower === 'text' ? decls : decls.filter((d) => !isTextOnlyStyleProp(d.property));
+          const filtered = textStyleAcceptingTag
+            ? decls
+            : decls.filter((d) => !isTextOnlyStyleProp(d.property));
           const props = filtered
             .map((d) => inlineStyleDeclToAst(d, ctx))
             .filter((p): p is t.ObjectProperty => p !== null);
           inlineStyleProps.push(...props);
-        } else {
+        } else if (native) {
           ctx.addDiagnostic({
             code: DiagnosticCodes.UNSUPPORTED_STYLE_UNIT_OR_PROP,
             severity: 'warning',
@@ -1082,6 +1327,16 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
             feature: 'style.inline',
             blocking: false,
           });
+        } else {
+          usedRuntimeWxmlHelpers.add('parseInlineStyle');
+          dynamicInlineStyleExprs.push(
+            t.callExpression(t.identifier('parseInlineStyle'), [
+              attrValueToTsExpr(attr, boundLocals, wxsModules),
+              t.identifier('layoutWidth'),
+              t.numericLiteral(ctx.options.designWidth),
+              ...(textStyleAcceptingTag ? [t.booleanLiteral(true)] : []),
+            ]),
+          );
         }
         continue;
       }
@@ -1094,15 +1349,16 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
               attr.span,
               ctx,
             );
-            const filtered =
-              tagLower === 'text' ? decls : decls.filter((d) => !isTextOnlyStyleProp(d.property));
+            const filtered = textStyleAcceptingTag
+              ? decls
+              : decls.filter((d) => !isTextOnlyStyleProp(d.property));
             for (const d of filtered) {
               const propAst = inlineStyleDeclToAst(d, ctx);
               if (propAst) inlineStyleProps.push(propAst);
             }
           } else {
             const camelProp = rawProp.replace(/-([a-z0-9])/gi, (_, ch: string) => ch.toUpperCase());
-            if (tagLower === 'text' || !isTextOnlyStyleProp(camelProp)) {
+            if (textStyleAcceptingTag || !isTextOnlyStyleProp(camelProp)) {
               inlineStyleProps.push(
                 t.objectProperty(
                   t.identifier(camelProp),
@@ -1120,8 +1376,9 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       }
       if (attr.name.startsWith('data-') || attr.name.startsWith('data:')) {
         const key = parseDatasetKey(attr.name);
+        const keyNode = t.isValidIdentifier(key) ? t.identifier(key) : t.stringLiteral(key);
         datasetEntries.push(
-          t.objectProperty(t.identifier(key), attrValueToTsExpr(attr, boundLocals, wxsModules)),
+          t.objectProperty(keyNode, attrValueToTsExpr(attr, boundLocals, wxsModules)),
         );
         continue;
       }
@@ -1206,6 +1463,119 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         idExpr = attrValueToTsExpr(attr, boundLocals, wxsModules);
       }
 
+      const boolAttr = (): t.Expression => {
+        if (attr.value.kind === 'literal') {
+          const value = attr.value.value;
+          return t.booleanLiteral(!(value === false || value === 'false' || value === '0'));
+        }
+        return attrValueToTsExpr(attr, boundLocals, wxsModules);
+      };
+
+      if (!customTarget) {
+        if (attr.name === 'aria-label' || attr.name === 'aria-labelledby') {
+          const value =
+            attr.value.kind === 'literal' && typeof attr.value.value === 'string'
+              ? t.stringLiteral(attr.value.value)
+              : wxmlText(attrValueToTsExpr(attr, boundLocals, wxsModules));
+          jsxAttrs.push(
+            t.jsxAttribute(t.jsxIdentifier(attr.name), t.jsxExpressionContainer(value)),
+          );
+          continue;
+        }
+        if (attr.name === 'role') {
+          if (attr.value.kind === 'literal' && typeof attr.value.value === 'string') {
+            jsxAttrs.push(
+              t.jsxAttribute(t.jsxIdentifier('role'), t.stringLiteral(attr.value.value)),
+            );
+          } else {
+            const expr = attrValueToTsExpr(attr, boundLocals, wxsModules);
+            jsxAttrs.push(
+              t.jsxAttribute(
+                t.jsxIdentifier('role'),
+                t.jsxExpressionContainer(
+                  t.tsAsExpression(expr, t.tsTypeReference(t.identifier('any'))),
+                ),
+              ),
+            );
+          }
+          continue;
+        }
+        if (
+          attr.name === 'aria-hidden' ||
+          attr.name === 'aria-modal' ||
+          attr.name === 'aria-busy' ||
+          attr.name === 'aria-checked' ||
+          attr.name === 'aria-disabled' ||
+          attr.name === 'aria-expanded' ||
+          attr.name === 'aria-selected'
+        ) {
+          jsxAttrs.push(
+            t.jsxAttribute(t.jsxIdentifier(attr.name), t.jsxExpressionContainer(boolAttr())),
+          );
+          continue;
+        }
+        if (attr.name === 'aria-pressed') {
+          jsxAttrs.push(
+            t.jsxAttribute(t.jsxIdentifier('aria-checked'), t.jsxExpressionContainer(boolAttr())),
+          );
+          continue;
+        }
+        if (attr.name === 'aria-current') {
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.UNSUPPORTED_ATTRIBUTE,
+            severity: 'warning',
+            message: 'aria-current has no direct React Native equivalent and was omitted',
+            span: attr.span,
+            feature: 'attr.aria-current',
+            blocking: false,
+          });
+          continue;
+        }
+        if (tagLower === 'scroll-view' && attr.name === 'show-scrollbar') {
+          const expr = boolAttr();
+          jsxAttrs.push(
+            t.jsxAttribute(
+              t.jsxIdentifier('showsVerticalScrollIndicator'),
+              t.jsxExpressionContainer(expr),
+            ),
+            t.jsxAttribute(
+              t.jsxIdentifier('showsHorizontalScrollIndicator'),
+              t.jsxExpressionContainer(expr),
+            ),
+          );
+          continue;
+        }
+        if (tagLower === 'input' && attr.name === 'type') {
+          if (attr.value.kind === 'literal') {
+            const raw = String(attr.value.value);
+            if (raw === 'number' || raw === 'digit') {
+              jsxAttrs.push(
+                t.jsxAttribute(t.jsxIdentifier('keyboardType'), t.stringLiteral('numeric')),
+              );
+            } else if (raw !== 'text') {
+              ctx.addDiagnostic({
+                code: DiagnosticCodes.UNSUPPORTED_ATTRIBUTE,
+                severity: 'warning',
+                message: `Input type "${raw}" has no direct React Native mapping`,
+                span: attr.span,
+                feature: 'attr.input.type',
+                blocking: false,
+              });
+            }
+          } else {
+            ctx.addDiagnostic({
+              code: DiagnosticCodes.UNSUPPORTED_ATTRIBUTE,
+              severity: 'warning',
+              message: 'Dynamic input type has no direct React Native mapping',
+              span: attr.span,
+              feature: 'attr.input.type',
+              blocking: false,
+            });
+          }
+          continue;
+        }
+      }
+
       // Special attribute mappings per built-in component
       if ((tagLower === 'image' || tagLower === 'cover-image') && attr.name === 'src') {
         if (attr.value.kind === 'literal') {
@@ -1261,7 +1631,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
                 t.objectExpression([
                   t.objectProperty(
                     t.identifier('uri'),
-                    attrValueToTsExpr(attr, boundLocals, wxsModules),
+                    wxmlText(attrValueToTsExpr(attr, boundLocals, wxsModules)),
                   ),
                 ]),
               ),
@@ -1272,10 +1642,23 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       }
 
       if ((tagLower === 'image' || tagLower === 'cover-image') && attr.name === 'mode') {
-        if (attr.value.kind === 'literal') {
+        if (rnTag === 'WxImage') {
+          jsxAttrs.push(
+            t.jsxAttribute(
+              t.jsxIdentifier('mode'),
+              attr.value.kind === 'literal'
+                ? t.stringLiteral(String(attr.value.value))
+                : t.jsxExpressionContainer(attrValueToTsExpr(attr, boundLocals, wxsModules)),
+            ),
+          );
+        } else if (attr.value.kind === 'literal') {
           const mappedMode = IMAGE_MODE_MAP[String(attr.value.value)] ?? 'cover';
           jsxAttrs.push(t.jsxAttribute(t.jsxIdentifier('resizeMode'), t.stringLiteral(mappedMode)));
         }
+        continue;
+      }
+      if ((tagLower === 'image' || tagLower === 'cover-image') && attr.name === 'webp') {
+        // React Native Image supports WebP natively on iOS and Android
         continue;
       }
 
@@ -1298,10 +1681,74 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         continue;
       }
 
+      if (tagLower === 'button' && attr.name === 'loading' && rnTag === 'Pressable') {
+        buttonLoadingExpr = boolAttr();
+        continue;
+      }
+
+      if ((tagLower === 'input' || tagLower === 'textarea') && attr.name === 'placeholder-class') {
+        let extractedColor: string | undefined;
+        if (attr.value.kind === 'literal' && typeof attr.value.value === 'string') {
+          const classNames = attr.value.value.split(/\s+/).filter(Boolean);
+          for (const cls of classNames) {
+            const bucket = styleBuckets.get(sanitizeIdentifier(cls, 'style'));
+            const colorVal = bucket?.declarations.color?.value;
+            if (colorVal?.kind === 'string') {
+              extractedColor = colorVal.value;
+            }
+          }
+          if (!extractedColor) {
+            for (const ruleItem of component.styles) {
+              if (!ruleItem.parsedSelector.supported) continue;
+              const matchesClass = classNames.some((cls) =>
+                ruleItem.parsedSelector.raw.split(/\s+/).some((tok) => tok.includes(`.${cls}`)),
+              );
+              if (!matchesClass) continue;
+              const colorDecl = ruleItem.declarations.find((d) => d.property === 'color');
+              if (colorDecl?.value.kind === 'string') {
+                extractedColor = colorDecl.value.value;
+              }
+            }
+          }
+        }
+        if (extractedColor) {
+          jsxAttrs.push(
+            t.jsxAttribute(t.jsxIdentifier('placeholderTextColor'), t.stringLiteral(extractedColor)),
+          );
+        } else {
+          ctx.addDiagnostic({
+            code: DiagnosticCodes.UNSUPPORTED_ATTRIBUTE,
+            severity: 'warning',
+            message: `placeholder-class on <${node.tag}> could not resolve a static color; set placeholderTextColor manually if needed`,
+            span: attr.span,
+            feature: `attr.${node.tag}.placeholder-class`,
+            blocking: false,
+          });
+        }
+        continue;
+      }
+
+      if (tagLower === 'input' && attr.name === 'confirm-type' && attr.value.kind === 'literal') {
+        const raw = String(attr.value.value);
+        jsxAttrs.push(
+          t.jsxAttribute(
+            t.jsxIdentifier('returnKeyType'),
+            t.stringLiteral(raw === 'return' ? 'default' : raw),
+          ),
+        );
+        continue;
+      }
+
       const mappedProp = rule.propMap?.[attr.name];
       if (mappedProp) {
         if (attr.value.kind === 'literal' && typeof attr.value.value === 'string') {
-          if (mappedProp === 'maxLength' && /^\d+$/.test(attr.value.value)) {
+          if (mappedProp === 'maxLength' && attr.value.value.trim() === '-1') {
+            continue;
+          }
+          if (
+            (mappedProp === 'maxLength' || mappedProp === 'lowerThreshold') &&
+            /^\d+$/.test(attr.value.value)
+          ) {
             jsxAttrs.push(
               t.jsxAttribute(
                 t.jsxIdentifier(mappedProp),
@@ -1316,6 +1763,9 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
             mappedProp === 'horizontal' ||
             mappedProp === 'checked' ||
             mappedProp === 'showInfo' ||
+            mappedProp === 'refresherEnabled' ||
+            mappedProp === 'refresherTriggered' ||
+            mappedProp === 'loading' ||
             (tagLower === 'switch' && mappedProp === 'value') ||
             mappedProp === 'secureTextEntry' ||
             mappedProp === 'autoFocus'
@@ -1380,14 +1830,17 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           }
           continue;
         }
+        const propName = attr.name.includes('-')
+          ? attr.name.replace(/-([a-z0-9])/gi, (_, ch: string) => ch.toUpperCase())
+          : attr.name;
         if (attr.value.kind === 'literal' && typeof attr.value.value === 'string') {
           jsxAttrs.push(
-            t.jsxAttribute(t.jsxIdentifier(attr.name), t.stringLiteral(attr.value.value)),
+            t.jsxAttribute(t.jsxIdentifier(propName), t.stringLiteral(attr.value.value)),
           );
         } else {
           jsxAttrs.push(
             t.jsxAttribute(
-              t.jsxIdentifier(attr.name),
+              t.jsxIdentifier(propName),
               t.jsxExpressionContainer(attrValueToTsExpr(attr, boundLocals, wxsModules)),
             ),
           );
@@ -1450,7 +1903,30 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           t.numericLiteral(threshold),
         );
       }
-      if (dynamicClassAttr)
+      const classSources = gate?.classSources;
+      if (classSources && classSources.length > 0) {
+        for (const source of classSources) {
+          const sourceAttr: AttributeIR = {
+            name: 'class',
+            value: source.value,
+            span: node.span,
+          };
+          for (const name of source.classes) {
+            const value = attrValueToTsExpr(sourceAttr, boundLocals, wxsModules);
+            const words = t.callExpression(
+              t.memberExpression(
+                t.callExpression(t.identifier('String'), [value]),
+                t.identifier('split'),
+              ),
+              [t.regExpLiteral('\\s+')],
+            );
+            const test = t.callExpression(t.memberExpression(words, t.identifier('includes')), [
+              t.stringLiteral(name),
+            ]);
+            condition = condition ? t.logicalExpression('&&', condition, test) : test;
+          }
+        }
+      } else if (dynamicClassAttr) {
         for (const name of gate?.classes ?? []) {
           const value = attrValueToTsExpr(dynamicClassAttr, boundLocals, wxsModules);
           const words = t.callExpression(
@@ -1465,6 +1941,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           ]);
           condition = condition ? t.logicalExpression('&&', condition, test) : test;
         }
+      }
       const push = (expr: t.Expression) =>
         styleExprs.push(
           condition ? t.conditionalExpression(condition, expr, t.identifier('undefined')) : expr,
@@ -1482,9 +1959,9 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
             span,
             feature: 'style.motion',
             code: DiagnosticCodes.UNSUPPORTED_STYLE_UNIT_OR_PROP,
-            severity: 'error',
-            blocking: true,
-            message: 'Animation requires an enabled Reanimated View, Image or Text',
+            severity: 'warning',
+            blocking: false,
+            message: 'Animation skipped because target element is not an enabled Reanimated View, Image or Text',
           });
           continue;
         }
@@ -1521,6 +1998,30 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     styleExprs.push(...conditionalClassStyleExprs, ...externalClassExprs);
     if (inlineStyleProps.length > 0) {
       styleExprs.push(t.objectExpression(inlineStyleProps));
+    }
+    if (dynamicInlineStyleExprs.length > 0) {
+      styleExprs.push(...dynamicInlineStyleExprs);
+    }
+    if (rnTag === 'Text') {
+      const textClamp = bucketKeys
+        .map((k) => styleBuckets.get(k)?.textClamp)
+        .find((c): c is NonNullable<typeof c> => Boolean(c));
+      if (textClamp && !jsxAttrs.some((a) => a.name.name === 'numberOfLines')) {
+        jsxAttrs.push(
+          t.jsxAttribute(
+            t.jsxIdentifier('numberOfLines'),
+            t.jsxExpressionContainer(t.numericLiteral(textClamp.numberOfLines)),
+          ),
+        );
+        if (textClamp.ellipsizeMode && !jsxAttrs.some((a) => a.name.name === 'ellipsizeMode')) {
+          jsxAttrs.push(
+            t.jsxAttribute(
+              t.jsxIdentifier('ellipsizeMode'),
+              t.stringLiteral(textClamp.ellipsizeMode),
+            ),
+          );
+        }
+      }
     }
     if (hiddenExpr) {
       styleExprs.push(
@@ -1577,10 +2078,31 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       if (matchingModel) modelHandledEvents.add(rnEvent);
 
       if (ev.handler === '__noop__') {
+        const isPressCatch = ev.mode === 'catch' && (rnEvent === 'onPress' || rnEvent === 'onLongPress');
         jsxAttrs.push(
           t.jsxAttribute(
             t.jsxIdentifier(rnEvent),
-            t.jsxExpressionContainer(t.arrowFunctionExpression([], t.blockStatement([]))),
+            t.jsxExpressionContainer(
+              isPressCatch
+                ? t.arrowFunctionExpression(
+                    [t.identifier('event')],
+                    t.blockStatement([
+                      t.expressionStatement(
+                        t.optionalCallExpression(
+                          t.optionalMemberExpression(
+                            t.identifier('event'),
+                            t.identifier('stopPropagation'),
+                            false,
+                            true,
+                          ),
+                          [],
+                          true,
+                        ),
+                      ),
+                    ]),
+                  )
+                : t.arrowFunctionExpression([], t.blockStatement([])),
+            ),
           ),
         );
         continue;
@@ -1588,6 +2110,8 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
 
       const handlerMember = t.memberExpression(t.identifier('handlers'), t.identifier(ev.handler));
       const paramCount = handlerParamCount.get(ev.handler) ?? 0;
+      const isPressCatch =
+        ev.mode === 'catch' && !customTarget && (rnEvent === 'onPress' || rnEvent === 'onLongPress');
       const needsWxmlEvent =
         ctx.options.eventMode === 'wxml-subset' &&
         (datasetEntries.length > 0 ||
@@ -1624,7 +2148,28 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
             : call,
         );
       } else if (!needsWxmlEvent && !matchingModel) {
-        eventExpr = handlerMember;
+        if (isPressCatch) {
+          eventExpr = t.arrowFunctionExpression(
+            [t.identifier('event')],
+            t.blockStatement([
+              t.expressionStatement(
+                t.optionalCallExpression(
+                  t.optionalMemberExpression(
+                    t.identifier('event'),
+                    t.identifier('stopPropagation'),
+                    false,
+                    true,
+                  ),
+                  [],
+                  true,
+                ),
+              ),
+              t.expressionStatement(t.callExpression(handlerMember, [])),
+            ]),
+          );
+        } else {
+          eventExpr = handlerMember;
+        }
       } else if (matchingModel) {
         const valId = t.identifier('value');
         if (matchingModel.paramType === 'string') {
@@ -1662,11 +2207,16 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           userCallStmt = t.expressionStatement(t.callExpression(handlerMember, []));
         }
         eventExpr = t.arrowFunctionExpression([valId], t.blockStatement([modelCall, userCallStmt]));
-      } else if (customTarget && !isStubbedBuiltin && paramCount > 0) {
+      } else if (
+        ((customTarget && !isStubbedBuiltin) ||
+          (rnTag === 'WxSwiper' && ev.name === 'change') ||
+          (rnTag === 'WxForm' && (ev.name === 'submit' || ev.name === 'reset'))) &&
+        paramCount > 0
+      ) {
         usedRuntimeWxmlHelpers.add('createWxmlEvent');
         const args: t.Expression[] = [
           t.stringLiteral(ev.name),
-          t.identifier('detail'),
+          t.logicalExpression('??', t.identifier('detail'), t.objectExpression([])),
           t.objectExpression(datasetEntries),
         ];
         if (idExpr) args.push(idExpr);
@@ -1684,6 +2234,8 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       } else {
         usedRuntimeWxmlHelpers.add('createWxmlEvent');
         const datasetObj = t.objectExpression(datasetEntries);
+        const callTarget =
+          paramCount === 0 ? t.tsAsExpression(handlerMember, t.tsAnyKeyword()) : handlerMember;
         if (ev.name === 'input' || ev.name === 'change' || ev.name === 'changing') {
           const valId = t.identifier('value');
           const detailObj = t.objectExpression([t.objectProperty(t.identifier('value'), valId)]);
@@ -1691,23 +2243,118 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
           if (idExpr) callArgs.push(idExpr);
           eventExpr = t.arrowFunctionExpression(
             [valId],
-            t.callExpression(handlerMember, [
+            t.callExpression(callTarget, [
               t.callExpression(t.identifier('createWxmlEvent'), callArgs),
             ]),
           );
         } else {
-          const callArgs: t.Expression[] = [
-            t.stringLiteral(ev.name),
-            t.objectExpression([]),
-            datasetObj,
-          ];
-          if (idExpr) callArgs.push(idExpr);
-          eventExpr = t.arrowFunctionExpression(
-            [],
-            t.callExpression(handlerMember, [
-              t.callExpression(t.identifier('createWxmlEvent'), callArgs),
-            ]),
+          const evIdent = t.identifier('event');
+          const nativeEv = t.optionalMemberExpression(
+            evIdent,
+            t.identifier('nativeEvent'),
+            false,
+            true,
           );
+          let detailExpr: t.Expression = t.objectExpression([]);
+          let usesEventParam = isPressCatch;
+          if (ev.name === 'confirm' || ev.name === 'blur' || ev.name === 'focus') {
+            usesEventParam = true;
+            detailExpr = t.objectExpression([
+              t.objectProperty(
+                t.identifier('value'),
+                t.optionalMemberExpression(
+                  t.tsAsExpression(nativeEv, t.tsAnyKeyword()),
+                  t.identifier('text'),
+                  false,
+                  true,
+                ),
+              ),
+            ]);
+          } else if (ev.name === 'scroll') {
+            usesEventParam = true;
+            const offset = t.optionalMemberExpression(
+              nativeEv,
+              t.identifier('contentOffset'),
+              false,
+              true,
+            );
+            detailExpr = t.objectExpression([
+              t.objectProperty(
+                t.identifier('scrollLeft'),
+                t.logicalExpression(
+                  '??',
+                  t.optionalMemberExpression(offset, t.identifier('x'), false, true),
+                  t.numericLiteral(0),
+                ),
+              ),
+              t.objectProperty(
+                t.identifier('scrollTop'),
+                t.logicalExpression(
+                  '??',
+                  t.optionalMemberExpression(
+                    t.cloneNode(offset, true),
+                    t.identifier('y'),
+                    false,
+                    true,
+                  ),
+                  t.numericLiteral(0),
+                ),
+              ),
+            ]);
+          } else if (ev.name === 'load') {
+            usesEventParam = true;
+            const src = t.optionalMemberExpression(nativeEv, t.identifier('source'), false, true);
+            detailExpr = t.objectExpression([
+              t.objectProperty(
+                t.identifier('width'),
+                t.logicalExpression(
+                  '??',
+                  t.optionalMemberExpression(src, t.identifier('width'), false, true),
+                  t.numericLiteral(0),
+                ),
+              ),
+              t.objectProperty(
+                t.identifier('height'),
+                t.logicalExpression(
+                  '??',
+                  t.optionalMemberExpression(
+                    t.cloneNode(src, true),
+                    t.identifier('height'),
+                    false,
+                    true,
+                  ),
+                  t.numericLiteral(0),
+                ),
+              ),
+            ]);
+          }
+          const callArgs: t.Expression[] = [t.stringLiteral(ev.name), detailExpr, datasetObj];
+          if (idExpr) callArgs.push(idExpr);
+          const callExpr = t.callExpression(callTarget, [
+            t.callExpression(t.identifier('createWxmlEvent'), callArgs),
+          ]);
+          if (isPressCatch) {
+            eventExpr = t.arrowFunctionExpression(
+              [evIdent],
+              t.blockStatement([
+                t.expressionStatement(
+                  t.optionalCallExpression(
+                    t.optionalMemberExpression(
+                      evIdent,
+                      t.identifier('stopPropagation'),
+                      false,
+                      true,
+                    ),
+                    [],
+                    true,
+                  ),
+                ),
+                t.expressionStatement(callExpr),
+              ]),
+            );
+          } else {
+            eventExpr = t.arrowFunctionExpression(usesEventParam ? [evIdent] : [], callExpr);
+          }
         }
       }
 
@@ -1738,7 +2385,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     }
 
     const isTextElement = rnTag === 'Text';
-    const childTextContext = isTextElement || Boolean(rule.wrapChildrenInText) || parentTextContext;
+    const childTextContext = isTextElement;
     const named = new Map<string, UiNode[]>();
     function assignedSlot(child: UiNode): string | undefined {
       if (child.kind === 'element') {
@@ -1757,16 +2404,17 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
       }
       return undefined;
     }
-    const ordinary = customTarget
-      ? node.children.filter((child) => {
-          const name = assignedSlot(child);
-          if (!name) return true;
-          const list = named.get(name) ?? [];
-          list.push(child);
-          named.set(name, list);
-          return false;
-        })
-      : node.children;
+    const ordinary =
+      customTarget && !isStubbedBuiltin
+        ? node.children.filter((child) => {
+            const name = assignedSlot(child);
+            if (!name) return true;
+            const list = named.get(name) ?? [];
+            list.push(child);
+            named.set(name, list);
+            return false;
+          })
+        : node.children;
     if (named.size) {
       jsxAttrs.push(
         t.jsxAttribute(
@@ -1784,16 +2432,48 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         ),
       );
     }
-    let children = convertNodesToJsxList(ordinary, boundLocals, childTextContext);
+    const gridMeta =
+      !rule.wrapChildrenInText && !childTextContext
+        ? bucketKeys.map((k) => styleBuckets.get(k)?.grid).find(Boolean)
+        : undefined;
+    let children: t.JSXElement['children'];
+    if (gridMeta && ordinary.length > 0) {
+      usedRnImports.add('View');
+      const gridItems = renderGridChildren(
+        ordinary,
+        boundLocals,
+        childTextContext,
+        gridMeta.cellStyleKey,
+      );
+      children = [
+        t.jsxElement(
+          t.jsxOpeningElement(
+            t.jsxIdentifier('View'),
+            [
+              t.jsxAttribute(
+                t.jsxIdentifier('style'),
+                t.jsxExpressionContainer(
+                  t.memberExpression(t.identifier('styles'), t.identifier(gridMeta.rowStyleKey)),
+                ),
+              ),
+            ],
+            false,
+          ),
+          t.jsxClosingElement(t.jsxIdentifier('View')),
+          gridItems,
+        ),
+      ];
+    } else {
+      children = convertNodesToJsxList(ordinary, boundLocals, childTextContext);
+    }
 
     if (rule.wrapChildrenInText && children.length > 0) {
       usedRnImports.add('Text');
-      const allAreNonText = children.every((c) => t.isJSXText(c) || t.isJSXExpressionContainer(c));
-      if (allAreNonText) {
-        const btnTextKeys = nodeTextStyleKeys?.get(node.id) ?? [];
-        const btnTextAttrs: t.JSXAttribute[] = [];
+      const btnTextKeys = nodeTextStyleKeys?.get(node.id) ?? [];
+      const makeBtnTextAttrs = (): t.JSXAttribute[] => {
+        const attrs: t.JSXAttribute[] = [];
         if (btnTextKeys.length === 1) {
-          btnTextAttrs.push(
+          attrs.push(
             t.jsxAttribute(
               t.jsxIdentifier('style'),
               t.jsxExpressionContainer(
@@ -1801,25 +2481,103 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
               ),
             ),
           );
+          const clamp = styleBuckets.get(btnTextKeys[0]!)?.textClamp;
+          if (clamp) {
+            attrs.push(
+              t.jsxAttribute(
+                t.jsxIdentifier('numberOfLines'),
+                t.jsxExpressionContainer(t.numericLiteral(clamp.numberOfLines)),
+              ),
+            );
+            if (clamp.ellipsizeMode) {
+              attrs.push(
+                t.jsxAttribute(
+                  t.jsxIdentifier('ellipsizeMode'),
+                  t.stringLiteral(clamp.ellipsizeMode),
+                ),
+              );
+            }
+          }
         }
-        children = [
+        return attrs;
+      };
+      // Apply button text styles to direct <Text> nodes that didn't already get one, and wrap
+      // any stray bare JSXText / expression runs in <Text> so mixed children never crash RN.
+      const wrapped: t.JSXElement['children'] = [];
+      let textRun: t.JSXElement['children'] = [];
+      const flushTextRun = () => {
+        if (textRun.length === 0) return;
+        wrapped.push(
           t.jsxElement(
-            t.jsxOpeningElement(t.jsxIdentifier('Text'), btnTextAttrs, false),
+            t.jsxOpeningElement(t.jsxIdentifier('Text'), makeBtnTextAttrs(), false),
             t.jsxClosingElement(t.jsxIdentifier('Text')),
-            children,
+            textRun,
           ),
-        ];
+        );
+        textRun = [];
+      };
+      for (const ch of children) {
+        if (t.isJSXText(ch)) {
+          if (ch.value.trim()) textRun.push(ch);
+        } else if (
+          t.isJSXElement(ch) &&
+          t.isJSXIdentifier(ch.openingElement.name, { name: 'Text' }) &&
+          btnTextKeys.length === 1 &&
+          !ch.openingElement.attributes.some(
+            (a) => t.isJSXAttribute(a) && a.name.name === 'style',
+          )
+        ) {
+          flushTextRun();
+          ch.openingElement.attributes.push(...makeBtnTextAttrs());
+          wrapped.push(ch);
+        } else {
+          flushTextRun();
+          wrapped.push(ch);
+        }
       }
+      flushTextRun();
+      children = wrapped;
     }
 
-    if (rnTag === 'Image' && hasTap) {
+    if (buttonLoadingExpr) {
+      usedRnImports.add('ActivityIndicator');
+      const indicator = t.jsxElement(
+        t.jsxOpeningElement(
+          t.jsxIdentifier('ActivityIndicator'),
+          [
+            t.jsxAttribute(t.jsxIdentifier('size'), t.stringLiteral('small')),
+            t.jsxAttribute(
+              t.jsxIdentifier('style'),
+              t.jsxExpressionContainer(
+                t.objectExpression([t.objectProperty(t.identifier('marginRight'), t.numericLiteral(6))]),
+              ),
+            ),
+          ],
+          true,
+        ),
+        null,
+        [],
+      );
+      children = [
+        t.jsxExpressionContainer(
+          t.conditionalExpression(buttonLoadingExpr, indicator, t.nullLiteral()),
+        ),
+        ...children,
+      ];
+    }
+
+    if ((rnTag === 'Image' || rnTag === 'WxImage') && hasTap) {
       usedRnImports.add('Pressable');
       const presses = jsxAttrs.filter(
         (attr) => attr.name.name === 'onPress' || attr.name.name === 'onLongPress',
       );
+      const imageJsxName =
+        animated && rnTag === 'Image'
+          ? t.jsxMemberExpression(t.jsxIdentifier('Animated'), t.jsxIdentifier('Image'))
+          : t.jsxIdentifier(rnTag);
       const image = t.jsxElement(
         t.jsxOpeningElement(
-          t.jsxIdentifier('Image'),
+          imageJsxName,
           jsxAttrs.filter((attr) => !presses.includes(attr)),
           true,
         ),
@@ -1845,6 +2603,7 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
 
   let rootJsxChildren = convertNodesToJsxList(component.template, new Set(), false);
 
+  const isComponentKind = component.kind === 'component';
   // If page has a `page` style rule or component has `:host` style rule, wrap root in a View
   const rootWrapperStyleKey =
     pageStyleBucket && Object.keys(pageStyleBucket.declarations).length > 0
@@ -1854,24 +2613,99 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
         : null;
   if (rootWrapperStyleKey) {
     usedRnImports.add('View');
+    const wrapperStyleExpr =
+      rootWrapperStyleKey === '__page__'
+        ? t.arrayExpression([
+            t.objectExpression([t.objectProperty(t.identifier('flex'), t.numericLiteral(1))]),
+            t.memberExpression(t.identifier('styles'), t.identifier('__page__')),
+          ])
+        : isComponentKind
+          ? t.arrayExpression([
+              t.memberExpression(t.identifier('styles'), t.identifier('__host__')),
+              t.identifier('style'),
+            ])
+          : t.memberExpression(t.identifier('styles'), t.identifier(rootWrapperStyleKey));
+    const wrapperAttrs: t.JSXAttribute[] = [
+      t.jsxAttribute(t.jsxIdentifier('style'), t.jsxExpressionContainer(wrapperStyleExpr)),
+    ];
+    if (isComponentKind) {
+      wrapperAttrs.push(
+        t.jsxAttribute(t.jsxIdentifier('nativeID'), t.jsxExpressionContainer(t.identifier('id'))),
+      );
+    }
     rootJsxChildren = [
       t.jsxElement(
-        t.jsxOpeningElement(
-          t.jsxIdentifier('View'),
-          [
-            t.jsxAttribute(
-              t.jsxIdentifier('style'),
-              t.jsxExpressionContainer(
-                t.memberExpression(t.identifier('styles'), t.identifier(rootWrapperStyleKey)),
-              ),
-            ),
-          ],
-          false,
-        ),
+        t.jsxOpeningElement(t.jsxIdentifier('View'), wrapperAttrs, false),
         t.jsxClosingElement(t.jsxIdentifier('View')),
         rootJsxChildren,
       ),
     ];
+  } else if (isComponentKind && rootJsxChildren.length > 0) {
+    const singleRoot =
+      rootJsxChildren.length === 1 && t.isJSXElement(rootJsxChildren[0])
+        ? rootJsxChildren[0]
+        : null;
+    const singleRootName =
+      singleRoot && t.isJSXIdentifier(singleRoot.openingElement.name)
+        ? singleRoot.openingElement.name.name
+        : null;
+    if (singleRoot && (singleRootName === 'View' || singleRootName === 'Pressable')) {
+      const existingStyleIdx = singleRoot.openingElement.attributes.findIndex(
+        (a) => t.isJSXAttribute(a) && a.name.name === 'style',
+      );
+      if (existingStyleIdx >= 0) {
+        const existingAttr = singleRoot.openingElement.attributes[existingStyleIdx] as t.JSXAttribute;
+        if (
+          t.isJSXExpressionContainer(existingAttr.value) &&
+          !t.isJSXEmptyExpression(existingAttr.value.expression)
+        ) {
+          const prevExpr = existingAttr.value.expression;
+          existingAttr.value = t.jsxExpressionContainer(
+            t.isArrayExpression(prevExpr)
+              ? t.arrayExpression([...prevExpr.elements, t.identifier('style')])
+              : t.arrayExpression([prevExpr, t.identifier('style')]),
+          );
+        }
+      } else {
+        singleRoot.openingElement.attributes.push(
+          t.jsxAttribute(t.jsxIdentifier('style'), t.jsxExpressionContainer(t.identifier('style'))),
+        );
+      }
+      if (
+        !singleRoot.openingElement.attributes.some(
+          (a) => t.isJSXAttribute(a) && a.name.name === 'nativeID',
+        )
+      ) {
+        singleRoot.openingElement.attributes.push(
+          t.jsxAttribute(
+            t.jsxIdentifier('nativeID'),
+            t.jsxExpressionContainer(t.identifier('id')),
+          ),
+        );
+      }
+    } else {
+      usedRnImports.add('View');
+      rootJsxChildren = [
+        t.jsxElement(
+          t.jsxOpeningElement(
+            t.jsxIdentifier('View'),
+            [
+              t.jsxAttribute(
+                t.jsxIdentifier('nativeID'),
+                t.jsxExpressionContainer(t.identifier('id')),
+              ),
+              t.jsxAttribute(
+                t.jsxIdentifier('style'),
+                t.jsxExpressionContainer(t.identifier('style')),
+              ),
+            ],
+            false,
+          ),
+          t.jsxClosingElement(t.jsxIdentifier('View')),
+          rootJsxChildren,
+        ),
+      ];
+    }
   }
 
   const returnExpr = wrapSingleOrFragment(rootJsxChildren);
@@ -1959,6 +2793,12 @@ export async function generateViewFile(opts: ViewCodegenOptions): Promise<ViewCo
     t.objectProperty(t.identifier('styles'), t.identifier('styles'), false, true),
     t.objectProperty(t.identifier('layoutWidth'), t.identifier('layoutWidth'), false, true),
   ];
+  if (isComponentKind) {
+    paramProps.push(
+      t.objectProperty(t.identifier('id'), t.identifier('id'), false, true),
+      t.objectProperty(t.identifier('style'), t.identifier('style'), false, true),
+    );
+  }
   if (externalClassSet.size > 0) {
     paramProps.push(
       t.objectProperty(t.identifier('externalStyles'), t.identifier('externalStyles'), false, true),

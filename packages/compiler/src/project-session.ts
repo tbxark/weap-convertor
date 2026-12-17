@@ -8,6 +8,7 @@ import {
   type ComponentIR,
   type ScriptIR,
   type SourceFile,
+  type SourceTsConfigFlags,
   type StyleRuleIR,
   type UiNode,
 } from '@weapp-convertor/core';
@@ -54,6 +55,9 @@ export interface ProjectSession {
   appConfig?: AppConfigIR;
   appScript?: ScriptIR;
   appStyles: StyleRuleIR[];
+  appStyleFiles: string[];
+  appStyleVariables?: Record<string, string>;
+  sourceTsConfig?: SourceTsConfigFlags;
   configFiles: string[];
   linkedUnits: LinkedUnit[];
   processUnit(
@@ -113,6 +117,7 @@ export async function openProjectSession(
     toSourcePath,
     appJsonPath,
     appStyles: [],
+    appStyleFiles: [],
     configFiles,
     linkedUnits: [],
     processUnit: async () => undefined,
@@ -126,6 +131,34 @@ export async function openProjectSession(
       await loadAppScript(session);
       await loadAppStyles(session);
     }
+    for (const tsCand of [joinRoot('tsconfig.json'), 'tsconfig.json']) {
+      if (await fs.exists(tsCand)) {
+        try {
+          const parsed = JSON.parse(await fs.readText(tsCand)) as {
+            compilerOptions?: SourceTsConfigFlags;
+          };
+          if (parsed.compilerOptions) {
+            session.sourceTsConfig = {
+              ...(typeof parsed.compilerOptions.strict === 'boolean'
+                ? { strict: parsed.compilerOptions.strict }
+                : {}),
+              ...(typeof parsed.compilerOptions.strictNullChecks === 'boolean'
+                ? { strictNullChecks: parsed.compilerOptions.strictNullChecks }
+                : {}),
+              ...(typeof parsed.compilerOptions.noImplicitAny === 'boolean'
+                ? { noImplicitAny: parsed.compilerOptions.noImplicitAny }
+                : {}),
+              ...(typeof parsed.compilerOptions.noUncheckedIndexedAccess === 'boolean'
+                ? { noUncheckedIndexedAccess: parsed.compilerOptions.noUncheckedIndexedAccess }
+                : {}),
+            };
+          }
+        } catch {
+          // ignore malformed tsconfig.json
+        }
+        break;
+      }
+    }
   } else {
     ctx.configurePathResolution(undefined, projectRoot || undefined);
   }
@@ -135,6 +168,16 @@ export async function openProjectSession(
   const visitedUnits = new Map<string, 'visiting' | 'done'>();
   const byUnit = new Map<string, LinkedUnit>();
 
+  const normalizeComponentRef = (ref: string): string => {
+    if (
+      ref.startsWith('plugin://') ||
+      ref.startsWith('wx://') ||
+      ref.startsWith('weui-miniprogram')
+    )
+      return ref;
+    return toSourcePath(ref);
+  };
+
   session.processUnit = async function processUnit(
     unitRelPath: string,
     kind: UnitKind,
@@ -142,7 +185,7 @@ export async function openProjectSession(
     overrides: UnitOverrides = {},
   ): Promise<LinkedUnit | undefined> {
     ctx.checkAborted();
-    const normUnit = normalizePosixPath(unitRelPath);
+    const normUnit = toSourcePath(normalizePosixPath(unitRelPath));
     const state = visitedUnits.get(normUnit);
     if (state === 'visiting') {
       ctx.addDiagnostic({
@@ -182,11 +225,14 @@ export async function openProjectSession(
       : defaultComponentConfig();
     const mergedUsingComponents: Record<string, string> = {};
     for (const [tag, ref] of Object.entries(appUsing)) {
-      if (joinRoot(ref) !== joinRoot(normUnit)) {
-        mergedUsingComponents[tag] = ref;
+      const normalized = normalizeComponentRef(ref);
+      if (joinRoot(normalized) !== joinRoot(normUnit)) {
+        mergedUsingComponents[tag] = normalized;
       }
     }
-    Object.assign(mergedUsingComponents, rawConfig.usingComponents);
+    for (const [tag, ref] of Object.entries(rawConfig.usingComponents)) {
+      mergedUsingComponents[tag] = normalizeComponentRef(ref);
+    }
     const config: ComponentConfigIR = {
       ...rawConfig,
       usingComponents: mergedUsingComponents,
@@ -211,7 +257,12 @@ export async function openProjectSession(
     const unitStyles: StyleRuleIR[] = [];
     const unitStyleDeps: string[] = [];
     if (styleEntry) {
-      const parsed = await styleCached(styleEntry.content, styleEntry.path, ctx);
+      const parsed = await styleCached(
+        styleEntry.content,
+        styleEntry.path,
+        ctx,
+        session.appStyleVariables,
+      );
       unitStyles.push(...parsed.rules);
       unitStyleDeps.push(styleEntry.path, ...parsed.dependencies);
     }
@@ -341,6 +392,10 @@ export async function loadAppStyles(session: ProjectSession): Promise<void> {
   if (appStyleEntry) {
     const parsed = await styleCached(appStyleEntry.content, appStyleEntry.path, session.ctx);
     session.appStyles.push(...parsed.rules);
+    session.appStyleFiles.push(appStyleEntry.path, ...parsed.dependencies);
+    if (parsed.variables && Object.keys(parsed.variables).length > 0) {
+      session.appStyleVariables = parsed.variables;
+    }
   }
 }
 

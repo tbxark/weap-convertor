@@ -547,6 +547,38 @@ describe('migration workspace', () => {
     expect((await errorOf(initWorkspace(src, host, { host: 'expo' }))).code).toBe('MP5004');
     expect((await errorOf(initWorkspace(src, path.join(src, 'out')))).code).toBe('MP5004');
     expect((await errorOf(initWorkspace(src, path.join(src, 'pages')))).code).toBe('MP7001');
+
+    const looseSrc = path.join(tmp, 'loose-src');
+    const looseShell = path.join(tmp, 'loose-shell');
+    await fs.mkdir(looseSrc, { recursive: true });
+    await fs.writeFile(
+      path.join(looseSrc, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { strict: false, strictNullChecks: false, noImplicitAny: false },
+      }),
+    );
+    await fs.writeFile(path.join(looseSrc, 'app.json'), '{"pages":["pages/a/index"]}');
+    await initWorkspace(looseSrc, looseShell, { host: 'expo' });
+    const hostTs = JSON.parse(await fs.readFile(path.join(looseShell, 'tsconfig.json'), 'utf8'));
+    expect(hostTs.compilerOptions.strict).toBe(true);
+    expect(hostTs.compilerOptions.strictNullChecks).toBe(false);
+    expect(hostTs.compilerOptions.noImplicitAny).toBe(false);
+    expect(await fs.readFile(path.join(looseShell, 'App.tsx'), 'utf8')).toContain(
+      '<Stack.Navigator id={undefined}>',
+    );
+  });
+
+  it('rejects invalid object hashes, escaping source paths, and duplicate mapping entries', async () => {
+    const { workspace: ws } = await initWorkspace(src, host);
+    expect(await ws.getObject('../../etc/passwd')).toBeUndefined();
+    const { candidate } = await ws.convert('page', 'pages/home/index');
+    const mapping = await integrate(ws, candidate!);
+    const dupMapping: MappingFile = {
+      unitId: mapping.unitId,
+      files: [...mapping.files, mapping.files[0]!],
+    };
+    const err = await errorOf(ws.accept(candidate!.id, dupMapping));
+    expect(err.code).toBe('MP7008');
   });
 });
 

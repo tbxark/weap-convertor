@@ -11,6 +11,7 @@ import {
   type CompilationContext,
   type ComponentIR,
   type RouteIR,
+  type SourceTsConfigFlags,
   type GeneratedFile,
   type StyleRuleIR,
   type TargetApiCapability,
@@ -21,7 +22,7 @@ import {
   type UiNode,
 } from '@weapp-convertor/core';
 import { collectComponentStyleBuckets, isTextOnlyStyleProp } from '@weapp-convertor/compiler-style';
-import { getRuntimeTemplate, type RuntimeTemplateId } from '@weapp-convertor/runtime';
+import { expoModules, getRuntimeTemplate, type RuntimeTemplateId } from '@weapp-convertor/runtime';
 import { generateControllerAndIndex } from './controller-codegen.js';
 import { generateHostShell, generateProjectScaffold } from './project-codegen.js';
 import { generateStylesFile } from './styles-codegen.js';
@@ -44,6 +45,7 @@ async function emitSingleUnit(opts: {
   usedAssets: Set<string>;
   extraComponentDeps: Record<string, string>;
   routes?: readonly RouteIR[];
+  sourceTsConfig?: SourceTsConfigFlags;
 }): Promise<GeneratedFile[]> {
   const {
     component,
@@ -149,13 +151,21 @@ async function emitSingleUnit(opts: {
   for (const h of viewRes.usedRuntimeHelpers) usedRuntimeTemplates.add(h);
   Object.assign(extraComponentDeps, viewRes.usedComponentDependencies);
 
+  const usesSafeArea = stylesCode.includes('insets.');
+  if (usesSafeArea) {
+    extraComponentDeps['react-native-safe-area-context'] =
+      expoModules['react-native-safe-area-context'];
+  }
+
   const ctrlRes = await generateControllerAndIndex({
     component,
     ctx,
     runtimeRelDir,
     pluginApiRules: apiRules,
     hasSlots,
+    usesSafeArea,
     ...(opts.routes ? { routes: opts.routes } : {}),
+    ...(opts.sourceTsConfig ? { sourceTsConfig: opts.sourceTsConfig } : {}),
   });
 
   for (const tpl of ctrlRes.usedRuntimeTemplates) usedRuntimeTemplates.add(tpl);
@@ -245,6 +255,27 @@ function reportCompatModules(
     });
 }
 
+const SAFE_CHAINABLE_STUBS = new Set([
+  'wx.createSelectorQuery',
+  'wx.createIntersectionObserver',
+  'wx.createCanvasContext',
+  'wx.createOffscreenCanvas',
+]);
+
+const SAFE_NOOP_STUBS: Record<string, string> = {
+  'wx.onNeedPrivacyAuthorization': 'undefined',
+  'wx.getPrivacySetting': '{ needAuthorization: false }',
+  'wx.requirePrivacyAuthorize': '{ errMsg: "requirePrivacyAuthorize:ok" }',
+  'wx.openPrivacyContract': '{ errMsg: "openPrivacyContract:ok" }',
+  'wx.getSetting': '{ authSetting: {} }',
+  'wx.openSetting': '{ authSetting: {} }',
+  'wx.showShareMenu': '{ errMsg: "showShareMenu:ok" }',
+  'wx.hideShareMenu': '{ errMsg: "hideShareMenu:ok" }',
+  'wx.updateShareMenu': '{ errMsg: "updateShareMenu:ok" }',
+  'wx.showShareImageMenu': '{ errMsg: "showShareImageMenu:ok" }',
+  'wx.canvasToTempFilePath': '{ tempFilePath: "" }',
+};
+
 function emitManualAdapters(
   files: GeneratedFile[],
   apiCapabilities: Map<string, TargetApiCapability>,
@@ -253,16 +284,58 @@ function emitManualAdapters(
     if (!['manual', 'unsupported'].includes(cap.support)) continue;
     const helper = 'manual' + toPascalCase(name.replace(/^wx\./, ''));
     const path = 'src/custom/adapters/' + helper + '.ts';
-    files.push({
-      path,
-      kind: 'code',
-      content: `export function ${helper}(options?:{fail?:(error:{errMsg:string})=>void;complete?:(result:unknown)=>void;success?:(result:unknown)=>void;[key:string]:unknown},..._args:unknown[]):never|void{
+    let content: string;
+    if (SAFE_CHAINABLE_STUBS.has(name)) {
+      content = `export function ${helper}(..._args:unknown[]):any{
+ console.warn(${JSON.stringify(`[weapp-convertor] ${name} requires manual implementation; returning safe chainable stub`)});
+ const noop:()=>void=()=>undefined;
+ const emptyRect={id:'',dataset:{},left:0,right:0,top:0,bottom:0,width:0,height:0,scrollLeft:0,scrollTop:0,scrollWidth:0,scrollHeight:0};
+ const results:any[]=[];
+ const proxy:any=new Proxy({
+  boundingClientRect(cb?:(r:any)=>void){results.push(emptyRect);if(cb)setTimeout(()=>cb(emptyRect),0);return proxy;},
+  scrollOffset(cb?:(r:any)=>void){results.push(emptyRect);if(cb)setTimeout(()=>cb(emptyRect),0);return proxy;},
+  fields(_f:unknown,cb?:(r:any)=>void){const res:Record<string,any>={node:null,width:0,height:0,dataset:{}};results.push(res);if(cb)setTimeout(()=>cb(res),0);return proxy;},
+  node(cb?:(r:any)=>void){const res:Record<string,any>={node:null};results.push(res);if(cb)setTimeout(()=>cb(res),0);return proxy;},
+  exec(cb?:(r:any[])=>void){const out=[...results];results.length=0;if(cb)setTimeout(()=>cb(out),0);return proxy;},
+  observe(_sel:string,cb?:(r:any)=>void){void cb;return proxy;},
+  disconnect:noop,
+  getContext:()=>proxy,
+  measureText:()=>({width:0}),
+  getImageData:()=>({data:new Uint8ClampedArray(4),width:1,height:1}),
+  createLinearGradient:()=>({addColorStop:noop}),
+  createRadialGradient:()=>({addColorStop:noop}),
+  createPattern:()=>({}),
+  toDataURL:()=>'',
+ } as Record<string|symbol,unknown>,{
+  get(target,prop){if(prop in target)return target[prop];return ()=>proxy;},
+ });
+ return proxy;
+}
+`;
+    } else if (name in SAFE_NOOP_STUBS) {
+      const payload = SAFE_NOOP_STUBS[name]!;
+      content = `export function ${helper}(..._args:unknown[]):any{
+ console.warn(${JSON.stringify(`[weapp-convertor] ${name} requires manual implementation; returning safe no-op stub`)});
+ const options=_args.find((arg):arg is {success?:(res:any)=>void;complete?:(res:any)=>void}=>typeof arg==='object'&&arg!==null&&!Array.isArray(arg)&&('success' in arg||'complete' in arg));
+ const result:any=${payload};
+ setTimeout(()=>{try{options?.success?.(result);}finally{options?.complete?.(result);}},0);
+}
+`;
+    } else {
+      content = `export function ${helper}(..._args:unknown[]):any{
  const failure={errMsg:${JSON.stringify(name + ':fail implementation required')}};
+ console.warn(${JSON.stringify(`[weapp-convertor] ${name} is not implemented yet`)});
+ const options=_args.find((arg):arg is {fail?:(error:{errMsg:string})=>void;complete?:(result:unknown)=>void}=>typeof arg==='object'&&arg!==null&&!Array.isArray(arg)&&('fail' in arg||'complete' in arg));
  try{
   if(options?.fail)options.fail(failure);else throw new Error(failure.errMsg);
  }finally{options?.complete?.(failure);}
 }
-`,
+`;
+    }
+    files.push({
+      path,
+      kind: 'code',
+      content,
     });
   }
 }
@@ -393,6 +466,9 @@ export const reactNativeTarget: TargetBackend = {
       });
     }
 
+    if (usedRuntimeTemplates.has('adapters/lifecycle')) {
+      usedRuntimeTemplates.add('adapters/navigation');
+    }
     for (const tplId of [...usedRuntimeTemplates].sort()) {
       const tpl = getRuntimeTemplate(tplId);
       files.push({
@@ -436,6 +512,7 @@ export const reactNativeTarget: TargetBackend = {
           project.appStyles,
           unit.outDir,
           ctx.options.strategy === 'native' ? project.appConfig?.routes : null,
+          project.sourceTsConfig ?? null,
         ],
         async (local) => {
           const templates = new Set<RuntimeTemplateId>(),
@@ -458,6 +535,7 @@ export const reactNativeTarget: TargetBackend = {
             usedAssets: assets,
             extraComponentDeps: deps,
             ...(project.appConfig ? { routes: project.appConfig.routes } : {}),
+            ...(project.sourceTsConfig ? { sourceTsConfig: project.sourceTsConfig } : {}),
           });
           return {
             files,
@@ -553,6 +631,12 @@ export default function ${name}({children,slots,style}:${name}Props){
       }
     }
 
+    if (usedRuntimeTemplates.has('adapters/lifecycle')) {
+      usedRuntimeTemplates.add('adapters/navigation');
+    }
+    if (usedRuntimeTemplates.has('adapters/ui')) {
+      usedRuntimeTemplates.add('components/ui-host');
+    }
     for (const tplId of [...usedRuntimeTemplates].sort()) {
       const tpl = getRuntimeTemplate(tplId);
       if (!seenPaths.has(tpl.targetPath)) {
@@ -607,6 +691,8 @@ export function useAppInstance(){
         components: project.components,
         extraDependencies: extraDeps,
         extraPermissions,
+        hasUiHost: usedRuntimeTemplates.has('components/ui-host'),
+        ...(project.sourceTsConfig ? { sourceTsConfig: project.sourceTsConfig } : {}),
       });
       files.push(...scaffoldFiles);
     }

@@ -41,6 +41,7 @@ export function nativeCapabilities(options: CompileOptions): CompilerPlugin {
         'env.USER_DATA_PATH',
         'downloadFile',
         'uploadFile',
+        'saveFile',
       ]);
       register('adapters/storage', 'storage.sync', [
         'getStorageSync',
@@ -59,8 +60,8 @@ export function nativeCapabilities(options: CompileOptions): CompilerPlugin {
           'android.permission.ACCESS_FINE_LOCATION',
         ],
       });
-      if (enabled('media'))
-        register('adapters/media', 'media.picker', ['chooseImage', 'chooseMedia'], {
+      if (enabled('media')) {
+        register('adapters/media', 'media.picker', ['chooseImage', 'chooseMedia', 'chooseVideo'], {
           ios: {
             NSPhotoLibraryUsageDescription: 'Allow photo library access to pick images and media',
           },
@@ -69,6 +70,70 @@ export function nativeCapabilities(options: CompileOptions): CompilerPlugin {
             'android.permission.READ_EXTERNAL_STORAGE',
           ],
         });
+        register('adapters/media-save', 'media.library', ['saveImageToPhotosAlbum'], {
+          ios: {
+            NSPhotoLibraryAddUsageDescription: 'Allow saving photos to your photo library',
+          },
+          android: [
+            'android.permission.READ_MEDIA_IMAGES',
+            'android.permission.READ_EXTERNAL_STORAGE',
+          ],
+        });
+      }
+
+      if (enabled('audio')) {
+        register('adapters/audio', 'media.audio', ['createInnerAudioContext']);
+      }
+
+      if (enabled('video')) {
+        api.registerComponent(
+          {
+            tag: 'video',
+            rnComponent: 'WxVideo',
+            importFrom: '__runtime__/components/video',
+            dependencies: getRuntimeTemplate('components/video').dependencies,
+            propMap: {
+              id: 'nativeID',
+              src: 'src',
+              autoplay: 'autoplay',
+              loop: 'loop',
+              muted: 'muted',
+              controls: 'controls',
+              poster: 'poster',
+              'object-fit': 'objectFit',
+            },
+            eventMap: {
+              play: 'onPlay',
+              pause: 'onPause',
+              ended: 'onEnded',
+              error: 'onError',
+            },
+            unsupportedAttrs: ['danmu-list', 'danmu-btn', 'enable-danmu'],
+          },
+          { override: true },
+        );
+      }
+
+      if (enabled('webview')) {
+        api.registerComponent(
+          {
+            tag: 'web-view',
+            rnComponent: 'WxWebView',
+            importFrom: '__runtime__/components/webview',
+            dependencies: getRuntimeTemplate('components/webview').dependencies,
+            propMap: {
+              id: 'nativeID',
+              src: 'src',
+            },
+            eventMap: {
+              message: 'onMessage',
+              load: 'onLoad',
+              error: 'onError',
+            },
+          },
+          { override: true },
+        );
+      }
 
       if (enabled('controls')) {
         api.registerComponent(

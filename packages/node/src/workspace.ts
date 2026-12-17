@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import {
   COMPILER_VERSION,
   DiagnosticCodes,
+  hasPathTraversal,
   MemoryVirtualFileSystem,
   normalizePosixPath,
   sha256,
@@ -22,6 +23,7 @@ import {
   type GeneratedFile,
   type MigrationStrategy,
   type MigrationTask,
+  type SourceTsConfigFlags,
 } from '@weapp-convertor/core';
 import { convertUnit, createHostShell } from '@weapp-convertor/compiler';
 import { convertPath, findProject, miniprogramRootOf, type ConvertPathResult } from './convert.js';
@@ -238,12 +240,32 @@ export class Workspace {
           path.join(WORKSPACE_DIR, 'local.json'),
       );
     const mp = config.options.miniprogramRoot ?? (await miniprogramRootOf(sourceRoot));
-    return new Workspace(targetRoot, config, sourceRoot, path.join(sourceRoot, mp ?? ''));
+    if (mp) {
+      const normMp = normalizePosixPath(mp);
+      if (hasPathTraversal(normMp) || path.isAbsolute(mp)) {
+        throw new WorkspaceError(
+          'Workspace miniprogramRoot must stay inside sourceRoot: ' + mp,
+          'MP7001',
+        );
+      }
+      const joined = path.resolve(sourceRoot, normMp);
+      if (!inside(sourceRoot, joined)) {
+        throw new WorkspaceError(
+          'Workspace miniprogramRoot escapes sourceRoot: ' + mp,
+          'MP7001',
+        );
+      }
+      return new Workspace(targetRoot, config, sourceRoot, joined);
+    }
+    return new Workspace(targetRoot, config, sourceRoot, sourceRoot);
   }
 
   // --- storage ---------------------------------------------------------------------------------
 
   private objectPath(hash: string) {
+    if (!/^[0-9a-f]{64}$/.test(hash)) {
+      throw new WorkspaceError('Invalid object hash: ' + hash, 'MP7001');
+    }
     return path.join(this.dir, 'objects', hash.slice(0, 2), hash);
   }
 
@@ -257,6 +279,7 @@ export class Workspace {
 
   /** Returns the object bytes, or undefined when missing or corrupted. */
   async getObject(hash: string): Promise<Uint8Array | undefined> {
+    if (!/^[0-9a-f]{64}$/.test(hash)) return undefined;
     const bytes = await fs.readFile(this.objectPath(hash)).catch(() => undefined);
     return bytes && sha256(new Uint8Array(bytes)) === hash ? new Uint8Array(bytes) : undefined;
   }
@@ -356,19 +379,39 @@ export class Workspace {
       // Move the lock away before deleting it. Removing it in place would briefly leave an empty
       // directory that a waiter's rename can replace, and the removal would then delete that lock.
       const released = `${lock}.released-${randomBytes(4).toString('hex')}`;
-      await fs.rename(lock, released);
-      await fs.rm(released, { recursive: true, force: true });
+      await fs.rename(lock, released).catch(() => undefined);
+      await fs.rm(released, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
   // --- helpers ---------------------------------------------------------------------------------
 
   private sourcePath(vfsPath: string) {
-    return path.join(this.sourceRoot, ...vfsPath.split('/'));
+    const norm = normalizePosixPath(vfsPath);
+    if (!norm || hasPathTraversal(norm) || path.isAbsolute(vfsPath)) {
+      throw new WorkspaceError('Source path escapes source root: ' + vfsPath, 'MP7001');
+    }
+    const abs = path.resolve(this.sourceRoot, norm);
+    if (!inside(this.sourceRoot, abs)) {
+      throw new WorkspaceError('Source path escapes source root: ' + vfsPath, 'MP7001');
+    }
+    return abs;
+  }
+
+  private async readSourceBytes(vfsPath: string): Promise<Buffer | undefined> {
+    let abs: string;
+    try {
+      abs = this.sourcePath(vfsPath);
+    } catch {
+      return undefined;
+    }
+    const real = await fs.realpath(abs).catch(() => undefined);
+    if (!real || !inside(this.sourceRoot, real)) return undefined;
+    return fs.readFile(real).catch(() => undefined);
   }
 
   private async currentSourceHash(vfsPath: string): Promise<string | null> {
-    const bytes = await fs.readFile(this.sourcePath(vfsPath)).catch(() => undefined);
+    const bytes = await this.readSourceBytes(vfsPath);
     return bytes ? sha256(new Uint8Array(bytes)) : null;
   }
 
@@ -502,7 +545,7 @@ export class Workspace {
     };
     // Store the exact inputs so the baseline can be rebuilt and source diffs shown later.
     for (const [file, hash] of Object.entries(result.inputs.files)) {
-      const bytes = await fs.readFile(this.sourcePath(file)).catch(() => undefined);
+      const bytes = await this.readSourceBytes(file);
       if (!bytes || sha256(new Uint8Array(bytes)) !== hash)
         throw new WorkspaceError(
           'Source changed during conversion: ' + file + '. Convert again',
@@ -596,7 +639,7 @@ export class Workspace {
   private async sourceObject(file: string, hash: string): Promise<Uint8Array | undefined> {
     const stored = await this.getObject(hash);
     if (stored) return stored;
-    const current = await fs.readFile(this.sourcePath(file)).catch(() => undefined);
+    const current = await this.readSourceBytes(file);
     if (!current || sha256(new Uint8Array(current)) !== hash) return undefined;
     await this.putObject(new Uint8Array(current));
     return new Uint8Array(current);
@@ -619,7 +662,7 @@ export class Workspace {
     for (const [file, hash] of Object.entries(history.inputs.files)) {
       let bytes = await this.getObject(hash);
       if (!bytes) {
-        const current = await fs.readFile(this.sourcePath(file)).catch(() => undefined);
+        const current = await this.readSourceBytes(file);
         if (!current || sha256(new Uint8Array(current)) !== hash) return undefined;
         bytes = new Uint8Array(current);
       }
@@ -666,7 +709,11 @@ export class Workspace {
       if (!unit) throw new WorkspaceError('Unknown unit ' + candidate.unitId);
       if (
         mapping.unitId !== unit.id &&
-        !unit.aliases.some((a) => `${unit.kind}:${a}` === mapping.unitId)
+        !unit.aliases.some(
+          (a) =>
+            `${unit.kind}:${a}` === mapping.unitId ||
+            `${unit.kind}:${a.replace(/\.wxml$/, '')}` === mapping.unitId,
+        )
       )
         throw new WorkspaceError(
           `Mapping is for ${mapping.unitId}, candidate belongs to ${unit.id}`,
@@ -711,7 +758,14 @@ export class Workspace {
       // Every generated file needs a destination or an explicit reason for omitting it.
       const problems: string[] = [];
       const generated = new Set(candidate.files.map((f) => f.path));
-      const byGenerated = new Map(mapping.files.map((f) => [f.generated, f]));
+      const byGenerated = new Map<string, MappingFile['files'][number]>();
+      for (const entry of mapping.files) {
+        if (byGenerated.has(entry.generated)) {
+          problems.push('duplicate generated file ' + entry.generated);
+        } else {
+          byGenerated.set(entry.generated, entry);
+        }
+      }
       for (const file of candidate.files) {
         const entry = byGenerated.get(file.path);
         if (!entry) problems.push('unmapped ' + file.path);
@@ -1154,19 +1208,35 @@ export class Workspace {
           : {}),
       });
     }
-    // Units that depend on a changed workspace unit, beyond what their own read set shows.
-    const changedIds = new Set(
-      report.filter((r) => r.state === 'changed' || r.state === 'deleted').map((r) => r.id),
-    );
+    // Units that transitively depend on a changed workspace unit, beyond what their own read set shows.
+    const propagated = new Map<string, string[]>();
+    for (const r of report) {
+      if (r.state === 'changed' || r.state === 'deleted') {
+        propagated.set(r.id, [r.id]);
+      }
+    }
+    const histories = new Map<string, Awaited<ReturnType<Workspace['history']>>>();
     for (const entry of report) {
-      if (!('baseline' in entry) || entry.state !== 'unchanged') continue;
-      const history = await this.history(entry.id, entry.baseline as string);
-      const via = history?.dependencies.find(
-        (d) => d.unit && d.kind !== 'route' && changedIds.has(d.unit),
-      );
-      if (via?.unit) {
-        entry.state = 'affected';
-        (entry.indirect as unknown[]).push({ via: via.unit, chain: [entry.id, via.unit] });
+      if ('baseline' in entry && entry.state === 'unchanged') {
+        histories.set(entry.id, await this.history(entry.id, entry.baseline as string));
+      }
+    }
+    let progress = true;
+    while (progress) {
+      progress = false;
+      for (const entry of report) {
+        if (!('baseline' in entry) || entry.state !== 'unchanged') continue;
+        const history = histories.get(entry.id);
+        const via = history?.dependencies.find(
+          (d) => d.unit && d.kind !== 'route' && propagated.has(d.unit),
+        );
+        if (via?.unit) {
+          const chain = [entry.id, ...propagated.get(via.unit)!];
+          entry.state = 'affected';
+          (entry.indirect as unknown[]).push({ via: via.unit, chain });
+          propagated.set(entry.id, chain);
+          progress = true;
+        }
       }
     }
     const uncovered = git ? [...git.paths].filter((p) => !read.has(p)).sort() : [];
@@ -1329,6 +1399,41 @@ async function gitChanges(root: string, since: string) {
   return { paths, renames };
 }
 
+async function readSourceTsConfigFlags(
+  sourceRoot: string,
+  miniRoot?: string,
+): Promise<SourceTsConfigFlags | undefined> {
+  const candidates = [
+    path.join(sourceRoot, 'tsconfig.json'),
+    ...(miniRoot ? [path.join(sourceRoot, miniRoot, 'tsconfig.json')] : []),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(await fs.readFile(candidate, 'utf8')) as {
+        compilerOptions?: SourceTsConfigFlags;
+      };
+      if (parsed.compilerOptions) {
+        const opts = parsed.compilerOptions;
+        return {
+          ...(typeof opts.strict === 'boolean' ? { strict: opts.strict } : {}),
+          ...(typeof opts.strictNullChecks === 'boolean'
+            ? { strictNullChecks: opts.strictNullChecks }
+            : {}),
+          ...(typeof opts.noImplicitAny === 'boolean'
+            ? { noImplicitAny: opts.noImplicitAny }
+            : {}),
+          ...(typeof opts.noUncheckedIndexedAccess === 'boolean'
+            ? { noUncheckedIndexedAccess: opts.noUncheckedIndexedAccess }
+            : {}),
+        };
+      }
+    } catch {
+      // ignore missing or malformed tsconfig.json
+    }
+  }
+  return undefined;
+}
+
 /** Creates workspace metadata. `expo` also creates a minimal Expo shell in a new directory. */
 export async function initWorkspace(
   source: string,
@@ -1344,7 +1449,8 @@ export async function initWorkspace(
   const sourceAbs = path.resolve(cwd, source);
   if (!(await fs.stat(sourceAbs).catch(() => undefined))?.isDirectory())
     throw new WorkspaceError('Source must be a directory: ' + source, 'MP5004');
-  const found = (await miniprogramRootOf(sourceAbs))
+  const miniRoot = await miniprogramRootOf(sourceAbs);
+  const found = miniRoot
     ? { rootDir: sourceAbs }
     : ((await findProject(sourceAbs)) ?? { rootDir: sourceAbs });
   const sourceRoot = await fs.realpath(found.rootDir);
@@ -1357,12 +1463,19 @@ export async function initWorkspace(
     );
   if (targetStat && !targetStat.isDirectory())
     throw new WorkspaceError('Target is not a directory: ' + target, 'MP5004');
-  const targetReal = targetStat
-    ? await fs.realpath(targetRoot)
-    : path.join(
-        await fs.realpath(path.dirname(targetRoot)).catch(() => path.dirname(targetRoot)),
-        path.basename(targetRoot),
-      );
+  const resolveCanonical = async (targetPath: string): Promise<string> => {
+    const tail: string[] = [];
+    let cur = path.resolve(targetPath);
+    while (true) {
+      const real = await fs.realpath(cur).catch(() => undefined);
+      if (real) return path.join(real, ...tail.reverse());
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(targetPath);
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  };
+  const targetReal = targetStat ? await fs.realpath(targetRoot) : await resolveCanonical(targetRoot);
   if (inside(sourceRoot, targetReal) || inside(targetReal, sourceRoot))
     throw new WorkspaceError('Target and source directories must not overlap', 'MP7001');
 
@@ -1385,7 +1498,12 @@ export async function initWorkspace(
     const entries = targetStat ? await fs.readdir(targetRoot) : [];
     if (entries.length)
       throw new WorkspaceError('--host expo needs a new or empty target directory', 'MP5004');
-    const shell = await createHostShell(path.basename(targetRoot), options.compileOptions);
+    const sourceTsConfig = await readSourceTsConfigFlags(sourceRoot, miniRoot ?? undefined);
+    const shell = await createHostShell(
+      path.basename(targetRoot),
+      options.compileOptions,
+      sourceTsConfig,
+    );
     for (const file of shell) {
       await writeAtomic(path.join(targetRoot, ...file.path.split('/')), file.content);
       files.push(file.path);
@@ -1426,7 +1544,15 @@ export interface PlannedUnit {
 /** Read-only plan: every page and component with dependencies, blockers and batch layers. */
 export async function planWorkspace(workspace: Workspace, overrides: Partial<CompileOptions> = {}) {
   const options = workspace.effectiveOptions(overrides);
-  const recorded = new Map((await workspace.units()).map((u) => [u.id, u]));
+  const allRecorded = await workspace.units();
+  const recorded = new Map<string, UnitRecord>();
+  for (const u of allRecorded) {
+    recorded.set(u.id, u);
+    for (const alias of u.aliases) {
+      recorded.set(`${u.kind}:${alias}`, u);
+      recorded.set(`${u.kind}:${alias.replace(/\.wxml$/, '')}`, u);
+    }
+  }
   const at = { root: workspace.sourceRoot, cwd: workspace.sourceDir };
   const routes = await convertPath('routes', '.', options, at).catch(() => undefined);
   const queue = (routes?.dependencies ?? [])

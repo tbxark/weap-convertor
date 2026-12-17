@@ -463,4 +463,32 @@ describe('convertUnit', () => {
       );
     });
   });
+
+  it('scopes diagnostics on standalone modules and clean pages away from unrelated app dependencies', async () => {
+    const withAppBlockers = new MemoryVirtualFileSystem({
+      'app.json': JSON.stringify({ pages: ['pages/home/index', 'pages/clean/index'] }),
+      'app.js': 'const priv = require("./utils/privacy"); App({ onLaunch() { void priv; } });',
+      'utils/privacy.js': 'export function checkPrivacy() { wx.getPrivacySetting({}); }',
+      'utils/icons.ts': 'export const ICONS = { home: "M0 0" };',
+      'pages/clean/index.wxml': '<view><text>Clean</text></view>',
+      'pages/clean/index.js': 'Page({});',
+      'pages/home/index.wxml': '<view><text>Home</text></view>',
+      'pages/home/index.js': 'Page({});',
+    });
+    const iconMod = await convertUnit({
+      kind: 'module',
+      input: 'utils/icons.ts',
+      fs: withAppBlockers,
+    });
+    expect(iconMod.status).toBe('success');
+    expect(iconMod.diagnostics.filter((d) => d.blocking)).toEqual([]);
+
+    const cleanPage = await convertUnit({
+      kind: 'page',
+      input: 'pages/clean/index',
+      fs: withAppBlockers,
+    });
+    expect(cleanPage.status).toBe('success');
+    expect(cleanPage.diagnostics.filter((d) => d.blocking)).toEqual([]);
+  });
 });

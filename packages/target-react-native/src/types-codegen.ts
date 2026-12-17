@@ -38,14 +38,30 @@ export async function generateTypesFile(
     (cls) => `${toExternalClassPropName(cls)}?: StyleProp<ViewStyle | TextStyle>;`,
   );
 
+  const propNames = new Set<string>();
   for (const prop of component.contract.props) {
+    propNames.add(prop.name);
     propsEntries.push(`  ${prop.name}${prop.required ? '' : '?'}: ${prop.type};`);
     dataEntries.push(`  ${prop.name}: ${prop.type};`);
   }
 
   for (const ev of component.contract.events) {
     const evPascal = toPascalCase(ev.name);
-    propsEntries.push(`  on${evPascal}?: (detail: ${ev.detailType}) => void;`);
+    const propName = `on${evPascal}`;
+    if (propNames.has(propName)) continue;
+    propNames.add(propName);
+    propsEntries.push(`  ${propName}?: (detail?: ${ev.detailType}) => void;`);
+  }
+
+  if (component.kind === 'component') {
+    if (!propNames.has('id')) {
+      propNames.add('id');
+      propsEntries.push(`  id?: string;`);
+    }
+    if (!propNames.has('style')) {
+      propNames.add('style');
+      propsEntries.push(`  style?: StyleProp<ViewStyle | TextStyle>;`);
+    }
   }
 
   for (const ext of externalClasses) {
@@ -89,7 +105,7 @@ export async function generateTypesFile(
   if (hasSlots) {
     lines.push("import type { ReactNode } from 'react';");
   }
-  if (externalClasses.length > 0) {
+  if (externalClasses.length > 0 || component.kind === 'component') {
     lines.push("import type { StyleProp, TextStyle, ViewStyle } from 'react-native';");
   }
   if (usesWxmlEvent) {
@@ -116,6 +132,10 @@ export async function generateTypesFile(
   lines.push('  };');
   lines.push('  styles: Styles;');
   lines.push('  layoutWidth: number;');
+  if (component.kind === 'component') {
+    lines.push('  id?: string;');
+    lines.push('  style?: StyleProp<ViewStyle>;');
+  }
   if (externalClasses.length > 0) {
     lines.push(`  externalStyles?: { ${externalStyleFields.join(' ')} };`);
   }

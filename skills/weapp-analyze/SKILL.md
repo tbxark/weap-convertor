@@ -25,7 +25,7 @@ analysis. Confirm the source root against `miniprogramRoot` in `project.config.j
 3. **Single units.** With `convert`:
    - `convert page "$PAGE" --root "$MINI" --emit ir --format json` shows one page's dependency
      closure;
-   - `convert routes` lists the route table.
+   - `convert routes app.json --root "$MINI"` lists the route table.
 
    Neither writes files.
 

@@ -422,3 +422,79 @@ it('uses native transfer events, reports real file paths and rejects paths outsi
   });
   expect(called).toBe(2);
 });
+
+it('dispatches active page bridge actions and UI overlay state cleanly', () => {
+  const { compile } = loadRuntimeModules();
+  const nav = compile(getRuntimeTemplate('adapters/navigation').content, {}) as {
+    registerActivePageBridge: (b: Record<string, unknown>) => () => void;
+    wxSetNavigationBarTitle: (o: { title: string; success?: () => void }) => void;
+    wxSetNavigationBarColor: (o: {
+      frontColor: string;
+      backgroundColor: string;
+      success?: () => void;
+    }) => void;
+    wxPageScrollTo: (o: { scrollTop: number; duration?: number }) => void;
+    wxStopPullDownRefresh: () => void;
+  };
+  const calls: unknown[] = [];
+  const release = nav.registerActivePageBridge({
+    setOptions: (opts: unknown) => calls.push(['setOptions', opts]),
+    scrollTo: (opts: unknown) => calls.push(['scrollTo', opts]),
+    stopPullDownRefresh: () => calls.push(['stopRefresh']),
+  });
+  nav.wxSetNavigationBarTitle({ title: 'Orders' });
+  nav.wxSetNavigationBarColor({ frontColor: '#000000', backgroundColor: '#FEFDF1' });
+  nav.wxPageScrollTo({ scrollTop: 120, duration: 200 });
+  nav.wxStopPullDownRefresh();
+  release();
+  expect(calls).toEqual([
+    ['setOptions', { title: 'Orders' }],
+    [
+      'setOptions',
+      {
+        headerTintColor: '#000000',
+        headerStyle: { backgroundColor: '#FEFDF1' },
+        headerTitleStyle: { color: '#000000' },
+      },
+    ],
+    ['scrollTo', { scrollTop: 120, duration: 200 }],
+    ['stopRefresh'],
+  ]);
+
+  const ui = compile(getRuntimeTemplate('adapters/ui').content, {
+    'react-native': {
+      ActionSheetIOS: { showActionSheetWithOptions: () => {} },
+      Alert: { alert: () => {} },
+      Platform: { OS: 'ios' },
+    },
+  }) as {
+    subscribeUiHost: (fn: (s: Record<string, unknown>) => void) => () => void;
+    wxShowActionSheet: (o: {
+      itemList: string[];
+      success?: (r: { tapIndex: number }) => void;
+    }) => void;
+    resolveUiActionSheet: (idx: number | null) => void;
+    wxPreviewImage: (o: { urls: string[]; current?: string }) => void;
+    closeUiPreviewImage: () => void;
+  };
+  const states: Array<Record<string, unknown>> = [];
+  const unsub = ui.subscribeUiHost((s) => states.push(s));
+  let tapped = -1;
+  ui.wxShowActionSheet({
+    itemList: ['A', 'B'],
+    success: (r) => {
+      tapped = r.tapIndex;
+    },
+  });
+  expect(states.at(-1)?.actionSheet).toMatchObject({ itemList: ['A', 'B'] });
+  ui.resolveUiActionSheet(1);
+  expect(tapped).toBe(1);
+  ui.wxPreviewImage({ urls: ['https://a.png', 'https://b.png'], current: 'https://b.png' });
+  expect(states.at(-1)?.preview).toMatchObject({
+    urls: ['https://a.png', 'https://b.png'],
+    currentIndex: 1,
+  });
+  ui.closeUiPreviewImage();
+  expect(states.at(-1)?.preview).toBeNull();
+  unsub();
+});

@@ -108,6 +108,32 @@ function findOpeningTagEnd(source: string, start: number): number {
   return -1;
 }
 
+function findOpeningTagStart(source: string, el: Element): number {
+  if (typeof el.startIndex !== 'number') return -1;
+  const tagNameLower = el.name.toLowerCase();
+  const isTagAt = (idx: number): boolean => {
+    if (source[idx] !== '<') return false;
+    if (source.slice(idx + 1, idx + 1 + el.name.length).toLowerCase() !== tagNameLower) {
+      return false;
+    }
+    const after = source[idx + 1 + el.name.length];
+    return after === undefined || /[\s/>]/.test(after);
+  };
+  let pos = el.startIndex;
+  if (isTagAt(pos)) return pos;
+  while (pos < source.length) {
+    const nextLt = source.indexOf('<', pos);
+    if (nextLt === -1) return -1;
+    if (isTagAt(nextLt)) return nextLt;
+    pos = nextLt + 1;
+  }
+  return -1;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
  * Brace- and quote-aware attribute scanner for opening tags that contain unquoted `attr={{ expr }}`
  * (valid in glass-easel WXML per https://developers.weixin.qq.com/miniprogram/dev/reference/wxml/data.html).
@@ -121,10 +147,13 @@ function scanOpeningTagAttribs(source: string, el: Element): Record<string, stri
     return el.attribs;
   }
 
-  const tagEnd = findOpeningTagEnd(source, el.startIndex);
+  const openStart = findOpeningTagStart(source, el);
+  if (openStart === -1) return el.attribs;
+
+  const tagEnd = findOpeningTagEnd(source, openStart);
   if (tagEnd === -1) return el.attribs;
 
-  let i = el.startIndex + 1 + el.name.length;
+  let i = openStart + 1 + el.name.length;
   const end = source[tagEnd - 1] === '/' ? tagEnd - 1 : tagEnd;
   const result: Record<string, string | undefined> = {};
 
@@ -167,6 +196,10 @@ function scanOpeningTagAttribs(source: string, el: Element): Record<string, stri
     }
   }
 
+  if (Object.keys(result).length === 0 && Object.keys(el.attribs).length > 0) {
+    return el.attribs;
+  }
+
   return result;
 }
 
@@ -184,13 +217,17 @@ function parseAttributeValue(
   if (tokens.length === 0) {
     return { kind: 'literal', value: '' };
   }
-  if (tokens.length === 1 && tokens[0]?.kind === 'expression') {
+  const nonWhitespaceTokens = tokens.filter(
+    (tok) => !(tok.kind === 'literal' && tok.value.trim() === ''),
+  );
+  if (nonWhitespaceTokens.length === 1 && nonWhitespaceTokens[0]?.kind === 'expression') {
+    const exprTok = nonWhitespaceTokens[0];
     const exprSpan: SourceSpan = {
       file: attrSpan.file,
-      start: tokens[0].startOffset,
-      end: tokens[0].endOffset,
+      start: exprTok.startOffset,
+      end: exprTok.endOffset,
     };
-    const expr = parseWxmlExpression(tokens[0].value, exprSpan, ctx, wxsModules);
+    const expr = parseWxmlExpression(exprTok.value, exprSpan, ctx, wxsModules);
     if (expr) {
       return { kind: 'expression', value: expr };
     }
@@ -216,10 +253,11 @@ function extractExprFromAttr(
   wxsModules: ReadonlySet<string>,
 ): Expr | null {
   const tokens = tokenizeInterpolation(raw, span, ctx);
-  if (tokens.length === 1 && tokens[0]?.kind === 'expression') {
+  const nonWs = tokens.filter((tok) => !(tok.kind === 'literal' && tok.value.trim() === ''));
+  if (nonWs.length === 1 && nonWs[0]?.kind === 'expression') {
     return parseWxmlExpression(
-      tokens[0].value,
-      { file: span.file, start: tokens[0].startOffset, end: tokens[0].endOffset },
+      nonWs[0].value,
+      { file: span.file, start: nonWs[0].startOffset, end: nonWs[0].endOffset },
       ctx,
       wxsModules,
     );
@@ -238,7 +276,12 @@ function extractExprFromAttr(
   return null;
 }
 
-function parseKeyIR(rawKey: string | undefined, span: SourceSpan, ctx: CompilationContext): KeyIR {
+function parseKeyIR(
+  rawKey: string | undefined,
+  span: SourceSpan,
+  ctx: CompilationContext,
+  indexVar = 'index',
+): KeyIR {
   if (rawKey === undefined || rawKey.trim() === '') {
     ctx.addDiagnostic({
       code: DiagnosticCodes.MISSING_FOR_KEY,
@@ -254,7 +297,7 @@ function parseKeyIR(rawKey: string | undefined, span: SourceSpan, ctx: Compilati
   }
   const trimmed = rawKey.trim();
   if (trimmed === '*this') return { kind: 'self' };
-  if (trimmed === 'index') return { kind: 'index' };
+  if (trimmed === 'index' || trimmed === indexVar) return { kind: 'index' };
   if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(trimmed)) {
     return { kind: 'property', name: trimmed };
   }
@@ -454,7 +497,8 @@ export function parseWxml(source: string, file: string, ctx: CompilationContext)
         typeof el.startIndex === 'number' &&
         typeof el.endIndex === 'number'
       ) {
-        const openEnd = findOpeningTagEnd(source, el.startIndex);
+        const openStart = findOpeningTagStart(source, el);
+        const openEnd = openStart !== -1 ? findOpeningTagEnd(source, openStart) : -1;
         const closeStart = source.lastIndexOf('</wxs', el.endIndex);
         if (openEnd !== -1 && closeStart > openEnd) {
           inlineCode = source.slice(openEnd + 1, closeStart);
@@ -622,11 +666,20 @@ export function parseWxml(source: string, file: string, ctx: CompilationContext)
         continue;
       }
 
-      // Htmlparser2 stores empty-value boolean attrs as ""
-      const normalizedVal =
-        attrVal === '' && !source.slice(span.start, span.end).includes(`${attrName}=`)
-          ? undefined
-          : attrVal;
+      // Htmlparser2 stores empty-value boolean attrs as "". Check only this element's opening tag.
+      let normalizedVal = attrVal;
+      if (attrVal === '') {
+        const openStart = findOpeningTagStart(source, el);
+        const openEnd = openStart !== -1 ? findOpeningTagEnd(source, openStart) : -1;
+        const openTagSlice =
+          openStart !== -1 && openEnd !== -1
+            ? source.slice(openStart, openEnd + 1)
+            : source.slice(span.start, span.end);
+        const hasEquals = new RegExp(`(?:^|\\s)${escapeRegExp(attrName)}\\s*=`).test(openTagSlice);
+        if (!hasEquals) {
+          normalizedVal = undefined;
+        }
+      }
       attrs.push({
         name: attrName,
         value: parseAttributeValue(normalizedVal, span, ctx, wxsModuleNames),
@@ -681,7 +734,7 @@ export function parseWxml(source: string, file: string, ctx: CompilationContext)
       const sourceExpr = extractExprFromAttr(forRaw ?? '', span, ctx, wxsModuleNames);
       const item = (attribs['wx:for-item'] ?? 'item').trim() || 'item';
       const index = (attribs['wx:for-index'] ?? 'index').trim() || 'index';
-      const key = parseKeyIR(attribs['wx:key'], span, ctx);
+      const key = parseKeyIR(attribs['wx:key'], span, ctx, index);
       if (sourceExpr) {
         current = {
           id: createNodeId(file, span.start, 'for'),

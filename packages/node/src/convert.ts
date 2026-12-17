@@ -115,7 +115,18 @@ export async function convertPath(
     if (!(await stat(rootDir))?.isDirectory())
       throw new ConvertInputError('--root must be a directory: ' + options.root, 'MP5004');
     const mp = compileOptions.miniprogramRoot ?? (await miniprogramRootOf(rootDir));
-    sourceDir = mp ? path.join(rootDir, mp) : rootDir;
+    if (mp) {
+      const normMp = normalizePosixPath(mp);
+      if (hasPathTraversal(normMp) || path.isAbsolute(mp)) {
+        throw new ConvertInputError('miniprogramRoot escapes the MiniProgram root: ' + mp, 'MP7001');
+      }
+      sourceDir = path.resolve(rootDir, normMp);
+      if (!inside(rootDir, sourceDir)) {
+        throw new ConvertInputError('miniprogramRoot escapes the MiniProgram root: ' + mp, 'MP7001');
+      }
+    } else {
+      sourceDir = rootDir;
+    }
     if (!isUrl(input)) inputAbs = path.resolve(sourceDir, input);
   } else if (isUrl(input)) {
     rootDir = sourceDir = cwd;
@@ -128,8 +139,22 @@ export async function convertPath(
     const found = await findProject(start);
     rootDir = found?.rootDir ?? start;
     sourceDir = found?.sourceDir ?? start;
-    if (compileOptions.miniprogramRoot)
-      sourceDir = path.join(rootDir, compileOptions.miniprogramRoot);
+    if (compileOptions.miniprogramRoot) {
+      const normMp = normalizePosixPath(compileOptions.miniprogramRoot);
+      if (hasPathTraversal(normMp) || path.isAbsolute(compileOptions.miniprogramRoot)) {
+        throw new ConvertInputError(
+          'miniprogramRoot escapes the MiniProgram root: ' + compileOptions.miniprogramRoot,
+          'MP7001',
+        );
+      }
+      sourceDir = path.resolve(rootDir, normMp);
+      if (!inside(rootDir, sourceDir)) {
+        throw new ConvertInputError(
+          'miniprogramRoot escapes the MiniProgram root: ' + compileOptions.miniprogramRoot,
+          'MP7001',
+        );
+      }
+    }
   }
 
   let relInput = input;

@@ -99,31 +99,73 @@ function getPropertyKeyName(key: t.Node, computed: boolean): string | null {
   return null;
 }
 
+function isBuiltinOnlyType(node: t.TSType): boolean {
+  if (
+    t.isTSStringKeyword(node) ||
+    t.isTSNumberKeyword(node) ||
+    t.isTSBooleanKeyword(node) ||
+    t.isTSNullKeyword(node) ||
+    t.isTSUndefinedKeyword(node) ||
+    t.isTSAnyKeyword(node) ||
+    t.isTSUnknownKeyword(node) ||
+    t.isTSLiteralType(node)
+  ) {
+    return true;
+  }
+  if (t.isTSUnionType(node) || t.isTSIntersectionType(node)) {
+    return node.types.every(isBuiltinOnlyType);
+  }
+  if (t.isTSParenthesizedType(node)) {
+    return isBuiltinOnlyType(node.typeAnnotation);
+  }
+  if (t.isTSArrayType(node)) {
+    return isBuiltinOnlyType(node.elementType);
+  }
+  return false;
+}
+
+function inferTypeFromTypeAnnotation(node: t.TSType): string {
+  if (isBuiltinOnlyType(node)) return exprToCode(node);
+  if (t.isTSArrayType(node)) return 'any[]';
+  if (t.isTSTypeReference(node) && t.isIdentifier(node.typeName, { name: 'Array' })) {
+    return 'any[]';
+  }
+  if (t.isTSTypeReference(node) && t.isIdentifier(node.typeName, { name: 'Record' })) {
+    return 'Record<string, any>';
+  }
+  return 'any';
+}
+
 function inferTypeFromExpr(expr: t.Expression | undefined): string | undefined {
   if (!expr) return undefined;
+  if (t.isTSAsExpression(expr) || t.isTSSatisfiesExpression(expr)) {
+    const typeNode = expr.typeAnnotation;
+    if (t.isTSType(typeNode)) return inferTypeFromTypeAnnotation(typeNode);
+  }
+  if (t.isTSNonNullExpression(expr)) return inferTypeFromExpr(expr.expression);
   if (t.isStringLiteral(expr)) return 'string';
   if (t.isNumericLiteral(expr)) return 'number';
   if (t.isBooleanLiteral(expr)) return 'boolean';
   if (t.isNullLiteral(expr)) return 'null';
   if (t.isArrayExpression(expr)) {
-    if (expr.elements.length === 0) return 'unknown[]';
+    if (expr.elements.length === 0) return 'any[]';
     const first = expr.elements[0];
     if (first && t.isExpression(first)) {
       const inner = inferTypeFromExpr(first);
       if (inner && inner !== 'unknown') return `${inner}[]`;
     }
-    return 'unknown[]';
+    return 'any[]';
   }
   if (t.isObjectExpression(expr)) {
     const fields: string[] = [];
     for (const prop of expr.properties) {
       if (t.isObjectProperty(prop) && !prop.computed && t.isExpression(prop.value)) {
         const k = getPropertyKeyName(prop.key, prop.computed);
-        const vType = inferTypeFromExpr(prop.value) ?? 'unknown';
+        const vType = inferTypeFromExpr(prop.value) ?? 'any';
         if (k) fields.push(`${k}: ${vType}`);
       }
     }
-    return fields.length > 0 ? `{ ${fields.join('; ')} }` : 'Record<string, unknown>';
+    return fields.length > 0 ? `{ ${fields.join('; ')} }` : 'Record<string, any>';
   }
   return undefined;
 }
@@ -139,16 +181,16 @@ function mapWxTypeName(node: t.Node | undefined): string {
       case 'Boolean':
         return 'boolean';
       case 'Array':
-        return 'unknown[]';
+        return 'any[]';
       case 'Object':
-        return 'Record<string, unknown>';
+        return 'Record<string, any>';
       case 'Function':
         return '(...args: unknown[]) => unknown';
       default:
         return 'unknown';
     }
   }
-  if (t.isNullLiteral(node)) return 'unknown';
+  if (t.isNullLiteral(node)) return 'any';
   return 'unknown';
 }
 
@@ -160,12 +202,13 @@ function methodToStatementList(fn: t.Function | t.ObjectMethod): {
   body: t.Statement[];
   params: t.FunctionParameter[];
   paramNames: string[];
+  returnType: t.TSTypeAnnotation | null | undefined;
   async: boolean;
 } {
   const body = t.isBlockStatement(fn.body) ? fn.body.body : [t.returnStatement(fn.body)];
   const params: t.FunctionParameter[] = [];
   const paramNames: string[] = [];
-  for (const p of fn.params) {
+  for (const [index, p] of fn.params.entries()) {
     if (
       t.isIdentifier(p) ||
       t.isObjectPattern(p) ||
@@ -176,12 +219,22 @@ function methodToStatementList(fn: t.Function | t.ObjectMethod): {
       params.push(p);
       if (t.isIdentifier(p)) {
         paramNames.push(p.name);
+      } else if (t.isAssignmentPattern(p)) {
+        paramNames.push(t.isIdentifier(p.left) ? p.left.name : `arg${index}`);
+      } else if (t.isRestElement(p)) {
+        paramNames.push(t.isIdentifier(p.argument) ? p.argument.name : `arg${index}`);
       } else {
-        paramNames.push(exprToCode(p));
+        paramNames.push(`arg${index}`);
       }
     }
   }
-  return { body, params, paramNames, async: fn.async };
+  return {
+    body,
+    params,
+    paramNames,
+    returnType: fn.returnType as t.TSTypeAnnotation | null | undefined,
+    async: fn.async,
+  };
 }
 
 function analyzeMethodBody(
@@ -193,9 +246,15 @@ function analyzeMethodBody(
   apiCalls: ApiCallIR[],
   triggerEvents: TriggerEventIR[],
   instanceFields: Set<string>,
-  globalUsage: { usesGetApp: boolean; usesGetCurrentPages: boolean; usesSelectorQuery: boolean },
+  globalUsage: {
+    usesGetApp: boolean;
+    usesGetCurrentPages: boolean;
+    usesSelectorQuery: boolean;
+    dataReads: Set<string>;
+    dataWrites: Set<string>;
+  },
 ): MethodIR {
-  const { body, params, paramNames, async } = methodToStatementList(fnNode);
+  const { body, params, paramNames, returnType, async } = methodToStatementList(fnNode);
   const span = nodeSpan(fnNode, file);
   const references = new Set<string>();
   let readsData = false;
@@ -212,8 +271,24 @@ function analyzeMethodBody(
   // Track aliases of `this` inside this method (e.g., `const self = this`)
   const thisAliases = new Set<string>();
 
+  function unwrapThisNode(expr: t.Node): t.Node {
+    let current = expr;
+    while (
+      t.isTSAsExpression(current) ||
+      t.isTSTypeAssertion(current) ||
+      t.isTSNonNullExpression(current)
+    ) {
+      current = current.expression;
+    }
+    return current;
+  }
+
   function isThisOrAlias(expr: t.Node): boolean {
-    return t.isThisExpression(expr) || (t.isIdentifier(expr) && thisAliases.has(expr.name));
+    const unwrapped = unwrapThisNode(expr);
+    return (
+      t.isThisExpression(unwrapped) ||
+      (t.isIdentifier(unwrapped) && thisAliases.has(unwrapped.name))
+    );
   }
 
   // Wrap method body in a dummy file/function for safe Babel traversal
@@ -250,18 +325,68 @@ function analyzeMethodBody(
         innerFunctionDepth--;
       },
     },
+    ObjectMethod: {
+      enter() {
+        innerFunctionDepth++;
+      },
+      exit() {
+        innerFunctionDepth--;
+      },
+    },
     VariableDeclarator(p) {
       if (
         innerFunctionDepth === 0 &&
         t.isIdentifier(p.node.id) &&
         p.node.init &&
-        t.isThisExpression(p.node.init)
+        t.isThisExpression(unwrapThisNode(p.node.init))
       ) {
         thisAliases.add(p.node.id.name);
       }
     },
     AwaitExpression() {
       seenAwait = true;
+    },
+    UpdateExpression(p) {
+      if (
+        innerFunctionDepth === 0 &&
+        t.isMemberExpression(p.node.argument) &&
+        t.isMemberExpression(p.node.argument.object) &&
+        isThisOrAlias(p.node.argument.object.object) &&
+        !p.node.argument.object.computed &&
+        t.isIdentifier(p.node.argument.object.property, { name: 'data' })
+      ) {
+        ctx.addDiagnostic({
+          code: DiagnosticCodes.DIRECT_DATA_MUTATION,
+          severity: 'error',
+          message: 'Direct mutation of "this.data.*" is not reactive; use "this.setData()" instead',
+          span,
+          suggestion: 'Replace direct assignment with this.setData({ ... })',
+          feature: 'script.setData',
+          blocking: true,
+        });
+        usesThisEscape = true;
+      }
+    },
+    OptionalMemberExpression(p) {
+      if (innerFunctionDepth > 0 && t.isThisExpression(unwrapThisNode(p.node.object))) {
+        return;
+      }
+      if (
+        isThisOrAlias(p.node.object) &&
+        !p.node.computed &&
+        t.isIdentifier(p.node.property, { name: 'data' })
+      ) {
+        readsData = true;
+        usesThisEscape = true;
+      } else if (
+        t.isMemberExpression(p.node.object) &&
+        isThisOrAlias(p.node.object.object) &&
+        !p.node.object.computed &&
+        t.isIdentifier(p.node.object.property, { name: 'data' })
+      ) {
+        readsData = true;
+        usesThisEscape = true;
+      }
     },
     AssignmentExpression(p) {
       // Detect direct `this.data.x = ...` mutation
@@ -296,7 +421,7 @@ function analyzeMethodBody(
     },
     MemberExpression(p) {
       // Inside non-arrow nested function, raw `this` refers to inner function's `this`, not component instance!
-      if (innerFunctionDepth > 0 && t.isThisExpression(p.node.object)) {
+      if (innerFunctionDepth > 0 && t.isThisExpression(unwrapThisNode(p.node.object))) {
         return;
       }
       if (!isThisOrAlias(p.node.object)) return;
@@ -328,10 +453,16 @@ function analyzeMethodBody(
         if (
           parent &&
           t.isMemberExpression(parent) &&
+          parent.object === p.node &&
           !parent.computed &&
           t.isIdentifier(parent.property)
         ) {
           references.add(parent.property.name);
+          globalUsage.dataReads.add(parent.property.name);
+        } else {
+          // Bare `this.data` (destructuring, computed access `this.data[k]`, `this.data?.x`,
+          // or passing `this.data` as a value) requires store mode where `__store.read()` exists.
+          usesThisEscape = true;
         }
       } else if (propName === 'properties') {
         const parent = p.parentPath?.node;
@@ -364,17 +495,22 @@ function analyzeMethodBody(
         }
 
         // Check wx.* or proven alias api.*
+        const calleeObject = t.isMemberExpression(callee)
+          ? unwrapThisNode(callee.object)
+          : undefined;
         if (
           t.isMemberExpression(callee) &&
-          t.isIdentifier(callee.object) &&
-          wxAliases.has(callee.object.name) &&
-          !p.scope.getBinding(callee.object.name)
+          calleeObject &&
+          t.isIdentifier(calleeObject) &&
+          wxAliases.has(calleeObject.name) &&
+          !p.scope.getBinding(calleeObject.name)
         ) {
+          const objectName = calleeObject.name;
           if (callee.computed) {
             ctx.addDiagnostic({
               code: DiagnosticCodes.DYNAMIC_WX_API,
               severity: 'error',
-              message: `Dynamic wx API access "${callee.object.name}[...]" cannot be analyzed statically`,
+              message: `Dynamic wx API access "${objectName}[...]" cannot be analyzed statically`,
               span,
               feature: 'api.dynamic',
               blocking: true,
@@ -383,7 +519,7 @@ function analyzeMethodBody(
               id: createNodeId(file, span.start, 'apicall'),
               span,
               api: 'wx.<dynamic>',
-              objectName: callee.object.name,
+              objectName,
               hasSuccess: false,
               hasFail: false,
               hasComplete: false,
@@ -420,7 +556,7 @@ function analyzeMethodBody(
               id: createNodeId(file, span.start, 'apicall'),
               span,
               api: `wx.${apiName}`,
-              objectName: callee.object.name,
+              objectName,
               hasSuccess,
               hasFail,
               hasComplete,
@@ -435,7 +571,7 @@ function analyzeMethodBody(
         if (
           innerFunctionDepth > 0 &&
           t.isMemberExpression(callee) &&
-          t.isThisExpression(callee.object)
+          t.isThisExpression(unwrapThisNode(callee.object))
         ) {
           return;
         }
@@ -481,6 +617,7 @@ function analyzeMethodBody(
                       hasNestedSetDataPath = true;
                     } else {
                       references.add(key);
+                      globalUsage.dataWrites.add(key);
                     }
                   } else {
                     hasNestedSetDataPath = true;
@@ -561,7 +698,7 @@ function analyzeMethodBody(
           !(
             innerFunctionDepth > 0 &&
             t.isMemberExpression(callee) &&
-            t.isThisExpression(callee.object)
+            t.isThisExpression(unwrapThisNode(callee.object))
           ) &&
           t.isMemberExpression(callee) &&
           isThisOrAlias(callee.object) &&
@@ -588,6 +725,7 @@ function analyzeMethodBody(
     body,
     params,
     paramNames,
+    ...(returnType ? { returnType } : {}),
     async,
     references: [...references].sort(),
     readsData,
@@ -744,7 +882,13 @@ export function analyzeScript(source: string, file: string, ctx: CompilationCont
   const apiCalls: ApiCallIR[] = [];
   const triggerEvents: TriggerEventIR[] = [];
   const instanceFields = new Set<string>();
-  const globalUsage = { usesGetApp: false, usesGetCurrentPages: false, usesSelectorQuery: false };
+  const globalUsage = {
+    usesGetApp: false,
+    usesGetCurrentPages: false,
+    usesSelectorQuery: false,
+    dataReads: new Set<string>(),
+    dataWrites: new Set<string>(),
+  };
   const externalClasses: string[] = [];
   const relations: string[] = [];
   let hasExportMethod = false;
@@ -894,6 +1038,7 @@ export function analyzeScript(source: string, file: string, ctx: CompilationCont
             if (t.isObjectExpression(pField.value)) {
               const wxType: string[] = [];
               const optionalTypes: string[] = [];
+              let typeNode: t.Node | undefined;
               let defaultExpr: t.Expression | undefined;
               let observerStr: string | undefined;
 
@@ -901,6 +1046,7 @@ export function analyzeScript(source: string, file: string, ctx: CompilationCont
                 if (!t.isObjectProperty(desc) && !t.isObjectMethod(desc)) continue;
                 const dKey = getPropertyKeyName(desc.key, desc.computed);
                 if (dKey === 'type' && t.isObjectProperty(desc)) {
+                  typeNode = desc.value;
                   wxType.push(mapWxTypeName(desc.value));
                 } else if (
                   dKey === 'optionalTypes' &&
@@ -949,7 +1095,13 @@ export function analyzeScript(source: string, file: string, ctx: CompilationCont
                 }
               }
 
+              if (!defaultExpr && typeNode) {
+                defaultExpr = defaultExprForWxType(typeNode);
+              }
+              const hasCastDefault =
+                defaultExpr && (t.isTSAsExpression(defaultExpr) || t.isTSSatisfiesExpression(defaultExpr));
               const typeHint =
+                (hasCastDefault ? inferTypeFromExpr(defaultExpr) : undefined) ||
                 [...wxType, ...optionalTypes].filter(Boolean).join(' | ') ||
                 inferTypeFromExpr(defaultExpr) ||
                 'unknown';
@@ -1334,6 +1486,8 @@ export function analyzeScript(source: string, file: string, ctx: CompilationCont
 
   // Determine stateMode (§6.3)
   const stateModeReasons: string[] = [];
+  const declaredStateNames = new Set(state.map((s) => s.name));
+  const declaredPropNames = new Set(properties.map((p) => p.name));
   const allMethods = [...methods, ...lifecycle.map((l) => l.method)];
   for (const m of allMethods) {
     if (m.usesThisAfterSetData)
@@ -1342,6 +1496,18 @@ export function analyzeScript(source: string, file: string, ctx: CompilationCont
     if (m.hasNestedSetDataPath)
       stateModeReasons.push(`Method "${m.name}" uses nested or dynamic setData path`);
     if (m.usesThisEscape) stateModeReasons.push(`Method "${m.name}" uses dynamic or escaping this`);
+  }
+  for (const key of globalUsage.dataWrites) {
+    if (!declaredStateNames.has(key)) {
+      stateModeReasons.push(`setData updates undeclared or property field "${key}"`);
+      break;
+    }
+  }
+  for (const key of globalUsage.dataReads) {
+    if (!declaredStateNames.has(key) && !declaredPropNames.has(key)) {
+      stateModeReasons.push(`Reads undeclared this.data field "${key}"`);
+      break;
+    }
   }
   if (observers.length > 0) stateModeReasons.push('Component defines property/data observers');
   if (behaviors.length > 0) stateModeReasons.push('Component uses behaviors');

@@ -59,7 +59,7 @@ describe('@weapp-convertor/compiler', () => {
     expect(byPath.has('src/generated/runtime/state.ts')).toBe(false);
 
     const view = byPath.get('src/generated/components/Counter/CounterView.tsx')!;
-    expect(view).toContain('<View style={styles.container}>');
+    expect(view).toContain('<View style={[styles.container, style]} nativeID={id}>');
     expect(view).toContain('onPress={handlers.increment}');
     expect(view).not.toContain('@tarojs');
 
@@ -317,8 +317,8 @@ describe('@weapp-convertor/compiler', () => {
     expect(viewFile).toContain('rawname:');
     // Inline style lowered to RN style object
     expect(viewFile).toContain("backgroundColor: '#fafafa'");
-    // Empty catchtap -> no-op handler
-    expect(viewFile).toContain('onPress={() => {}}');
+    // Empty catchtap -> stops propagation cleanly
+    expect(viewFile).toContain('event?.stopPropagation?.()');
 
     const hookFile = String(res.files.find((f) => f.path.endsWith('useBehaved.ts'))?.content ?? '');
     // Behavior initial state merged into store

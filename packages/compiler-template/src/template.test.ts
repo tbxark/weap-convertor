@@ -169,3 +169,51 @@ it('keeps comparisons, nested braces and markup strings inside text expressions'
   expect(nodes[1]?.span.start).toBe(source.indexOf('<view'));
   expect(analyzeTemplateScope(nodes).freeVariables.sort()).toEqual(['a', 'b', 'c']);
 });
+
+it('preserves attributes on elements immediately following Prettier multiline closing tags, respects custom wx:for-index, and scopes boolean attr checks to opening tag', () => {
+  const ctx = makeCtx();
+  const source = `<view><text
+      wx:if="{{showTitle}}"
+      class="title"
+      >{{title}}</text
+    ><image
+      wx:if="{{imgUrl}}"
+      class="hero"
+      src="{{imgUrl}}"
+      mode="widthFix"
+      bindtap="onPreview"
+    /><view disabled><input disabled="false" /></view><view wx:for="{{list}}" wx:for-index="idx" wx:key="idx" wx:if=" {{visible}} "><text>{{idx !== undefined ? idx : NaN}}</text></view></view>`;
+  const { nodes } = parseWxml(source, 'prettier.wxml', ctx);
+  expect(ctx.getDiagnostics().filter((d) => d.blocking)).toEqual([]);
+  const root = nodes[0]!;
+  expect(root.kind).toBe('element');
+  if (root.kind === 'element') {
+    const imgIf = root.children[1]!;
+    expect(imgIf.kind).toBe('if');
+    if (imgIf.kind === 'if') {
+      const img = imgIf.branches[0]!.body[0]!;
+      expect(img.kind).toBe('element');
+      if (img.kind === 'element') {
+        expect(img.tag).toBe('image');
+        expect(img.attrs.map((a) => a.name)).toEqual(['class', 'src', 'mode']);
+        expect(img.events.map((e) => e.name)).toEqual(['tap']);
+      }
+    }
+    const btn = root.children[2]!;
+    expect(btn.kind).toBe('element');
+    if (btn.kind === 'element') {
+      expect(btn.attrs.find((a) => a.name === 'disabled')?.value).toEqual({
+        kind: 'literal',
+        value: true,
+      });
+    }
+    const loop = root.children[3]!;
+    expect(loop.kind).toBe('for');
+    if (loop.kind === 'for') {
+      expect(loop.key).toEqual({ kind: 'index' });
+    }
+  }
+  const scope = analyzeTemplateScope(nodes);
+  expect(scope.freeVariables).not.toContain('undefined');
+  expect(scope.freeVariables).not.toContain('NaN');
+});

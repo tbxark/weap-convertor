@@ -76,8 +76,13 @@ export function createNodeCache(base = process.cwd()) {
       remember(key, value);
       await directory(true);
       const tmp = path.join(root, randomUUID());
-      await fs.writeFile(tmp, value, { flag: 'wx', mode: 0o600 });
-      await fs.rename(tmp, path.join(root, key));
+      try {
+        await fs.writeFile(tmp, value, { flag: 'wx', mode: 0o600 });
+        await fs.rename(tmp, path.join(root, key));
+      } catch (err) {
+        await fs.unlink(tmp).catch(() => undefined);
+        throw err;
+      }
     },
   };
   async function stats(clean = false) {

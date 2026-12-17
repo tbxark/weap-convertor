@@ -3,6 +3,7 @@ import type {
   ComponentContract,
   Dependency,
   ProjectIR,
+  SourceTsConfigFlags,
   StyleDeclarationIR,
   StyleRuleIR,
   UiNode,
@@ -296,7 +297,10 @@ export interface TargetBackend {
   /** Extracts an embeddable fragment from one generated file. */
   createFragment?(file: GeneratedFile): TargetFragment | undefined;
   /** Minimal empty host app for incremental migration into a new directory. */
-  createHostShell?(input: { projectName: string }): Promise<GeneratedFile[]>;
+  createHostShell?(input: {
+    projectName: string;
+    sourceTsConfig?: SourceTsConfigFlags;
+  }): Promise<GeneratedFile[]>;
 }
 
 export interface StageCache {

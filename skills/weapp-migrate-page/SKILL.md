@@ -29,7 +29,7 @@ the page, page-only WXS and the Runtime.
 - `dependencies` lists components, modules, the App store and navigation targets. `route`
   entries are destinations that are not migrated yet.
 - Add `--deps include` for a candidate that typechecks on its own.
-- `convert json` on the page config gives `screenOptions`; `convert routes` gives the route table.
+- `convert json` on the page config gives `screenOptions`; `convert routes app.json --root "$MINI"` gives the route table.
 
 In a workspace, run `convert page "$PAGE" --workspace "$HOST" --format json`. Check `diff` for
 `hostCollision`, integrate the page, then `accept` (see weapp-migrate).

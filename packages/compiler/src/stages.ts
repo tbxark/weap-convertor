@@ -49,9 +49,14 @@ export async function analyzeCached(content: string, path: string, ctx: Compilat
     analyzeScript(content, path, local),
   );
 }
-export async function styleCached(content: string, path: string, ctx: CompilationContext) {
-  return cachedStage(ctx, 'style', [content, path], (local) =>
-    parseStyleSource(content, path, local),
+export async function styleCached(
+  content: string,
+  path: string,
+  ctx: CompilationContext,
+  globalVariables?: Record<string, string>,
+) {
+  return cachedStage(ctx, 'style', [content, path, globalVariables ?? null], (local) =>
+    parseStyleSource(content, path, local, undefined, undefined, globalVariables),
   );
 }
 export async function linkCached({ ctx, ...input }: Parameters<typeof linkComponent>[0]) {
@@ -199,7 +204,7 @@ export async function emitSession(
   root: string,
   options: { scaffold?: boolean; moduleEntries?: string[] } = {},
 ): Promise<EmittedProject> {
-  const { ctx, registry, linkedUnits, appConfig, appScript, appStyles } = session;
+  const { ctx, registry, linkedUnits, appConfig, appScript, appStyles, sourceTsConfig } = session;
   const components = linkedUnits.map((u) => u.ir);
   const projectIR: ProjectIR = {
     irVersion: IR_VERSION,
@@ -211,6 +216,7 @@ export async function emitSession(
     behaviors: new Map(),
     wxsModules: components.flatMap((c) => c.wxsModules),
     dependencies: components.flatMap((c) => c.dependencies),
+    ...(sourceTsConfig ? { sourceTsConfig } : {}),
   };
 
   for (const stage of ['normalize', 'analyze', 'lower'] as const) {

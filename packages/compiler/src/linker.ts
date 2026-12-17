@@ -28,6 +28,143 @@ import {
 } from '@weapp-convertor/compiler-template';
 import { compileWxsModule, getWxsDependencyTargetFile } from '@weapp-convertor/compiler-wxs';
 
+function tsTypeToText(node: t.TSType | null | undefined): string | undefined {
+  if (!node) return undefined;
+  switch (node.type) {
+    case 'TSAnyKeyword':
+      return 'any';
+    case 'TSStringKeyword':
+      return 'string';
+    case 'TSNumberKeyword':
+      return 'number';
+    case 'TSBooleanKeyword':
+      return 'boolean';
+    case 'TSUnknownKeyword':
+      return 'unknown';
+    case 'TSNullKeyword':
+      return 'null';
+    case 'TSUndefinedKeyword':
+      return 'undefined';
+    case 'TSVoidKeyword':
+      return 'void';
+    case 'TSNeverKeyword':
+      return 'never';
+    case 'TSObjectKeyword':
+      return 'object';
+    case 'TSSymbolKeyword':
+      return 'symbol';
+    case 'TSBigIntKeyword':
+      return 'bigint';
+    case 'TSArrayType': {
+      const inner = tsTypeToText(node.elementType);
+      return inner ? `${inner}[]` : undefined;
+    }
+    case 'TSTypeReference': {
+      if (node.typeName.type !== 'Identifier') return 'any';
+      const name = node.typeName.name;
+      if (name.startsWith('WechatMiniprogram')) return 'any';
+      const genericNames = new Set([
+        'Array',
+        'ReadonlyArray',
+        'Record',
+        'Partial',
+        'Required',
+        'Readonly',
+        'Pick',
+        'Omit',
+        'Promise',
+        'Map',
+        'Set',
+      ]);
+      if (node.typeArguments?.params?.length) {
+        if (!genericNames.has(name)) return 'any';
+        const args = node.typeArguments.params.map((p) => tsTypeToText(p));
+        if (args.some((a) => !a)) return 'any';
+        return `${name}<${args.join(', ')}>`;
+      }
+      return 'any';
+    }
+    case 'TSUnionType': {
+      const parts = node.types.map((p) => tsTypeToText(p));
+      if (parts.some((p) => !p)) return 'any';
+      return parts.join(' | ');
+    }
+    case 'TSIntersectionType': {
+      const parts = node.types.map((p) => tsTypeToText(p));
+      if (parts.some((p) => !p)) return 'any';
+      return parts.join(' & ');
+    }
+    case 'TSTupleType': {
+      const parts = node.elementTypes.map((p) => tsTypeToText(p));
+      if (parts.some((p) => !p)) return 'any';
+      return `[${parts.join(', ')}]`;
+    }
+    case 'TSLiteralType': {
+      const lit = node.literal;
+      if (t.isStringLiteral(lit)) return JSON.stringify(lit.value);
+      if (t.isNumericLiteral(lit)) return String(lit.value);
+      if (t.isBooleanLiteral(lit)) return String(lit.value);
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function readParamTypeAnnotation(node: t.Node): { present: boolean; text?: string } {
+  const annotation = (node as { typeAnnotation?: t.TSTypeAnnotation | null }).typeAnnotation;
+  if (!annotation) return { present: false };
+  const text = tsTypeToText(annotation.typeAnnotation as t.TSType);
+  return text === undefined ? { present: true } : { present: true, text };
+}
+
+function inferDefaultLiteralType(node: t.Node | null | undefined): string | undefined {
+  if (!node) return undefined;
+  if (t.isStringLiteral(node)) return 'string';
+  if (t.isNumericLiteral(node)) return 'number';
+  if (t.isBooleanLiteral(node)) return 'boolean';
+  if (t.isArrayExpression(node)) return 'unknown[]';
+  if (t.isNullLiteral(node)) return 'any';
+  return undefined;
+}
+
+function handlerParamSignature(
+  params: readonly t.FunctionParameter[],
+  index: number,
+  evParamType: string | undefined,
+): string {
+  const param = params[index];
+  if (!param) return `arg${index}: unknown`;
+  if (t.isRestElement(param)) {
+    const name = t.isIdentifier(param.argument) ? param.argument.name : `args${index}`;
+    const ann = readParamTypeAnnotation(param.argument);
+    const type = ann.present ? (ann.text ?? 'any') : 'unknown[]';
+    return `...${name}: ${type}`;
+  }
+  let target: t.Node = param;
+  let type: string | undefined;
+  let hasDefault = false;
+  if (t.isAssignmentPattern(param)) {
+    target = param.left;
+    hasDefault = true;
+    const ann = readParamTypeAnnotation(target);
+    type = ann.present ? (ann.text ?? 'any') : inferDefaultLiteralType(param.right);
+  }
+  let name = `arg${index}`;
+  if (t.isIdentifier(target)) {
+    name = target.name;
+    if (type === undefined) {
+      const ann = readParamTypeAnnotation(target);
+      if (ann.present) type = ann.text ?? 'any';
+    }
+  } else if (t.isObjectPattern(target) || t.isArrayPattern(target)) {
+    const ann = readParamTypeAnnotation(target);
+    type = ann.present ? (ann.text ?? 'any') : 'any';
+  }
+  if (index === 0 && evParamType) type = evParamType;
+  return `${name}: ${type ?? (hasDefault ? 'any' : 'unknown')}`;
+}
+
 export interface LinkedComponentResult {
   ir: ComponentIR;
   templatesMap: Map<string, UiNode[]>;
@@ -705,7 +842,7 @@ export async function linkComponent(opts: {
   const methodSet = new Set<string>();
 
   const effectiveScript = script
-    ? await resolveAndMergeBehaviors(script, normWxml.replace(/\.wxml$/, '.js'), ctx, dependencies)
+    ? await resolveAndMergeBehaviors(script, script.source || normWxml.replace(/\.wxml$/, '.js'), ctx, dependencies)
     : undefined;
 
   const effectiveConfig: ComponentConfigIR = {
@@ -783,7 +920,8 @@ export async function linkComponent(opts: {
       }
       const hinted = typeHints?.data?.[s.name];
       // `null` only describes the initial value; the hook state is widened to unknown to match.
-      const finalType = hinted ?? (s.typeHint === 'null' ? 'unknown' : s.typeHint) ?? 'unknown';
+      const finalType =
+        hinted ?? (s.typeHint === 'null' || s.typeHint === undefined ? 'any' : s.typeHint);
       const typeSource: SymbolInfo['typeSource'] = hinted
         ? 'hint'
         : s.typeHint
@@ -815,8 +953,8 @@ export async function linkComponent(opts: {
         hinted ??
         (m.paramNames.length === 0
           ? '() => void'
-          : `(${m.paramNames
-              .map((pn, idx) => `${pn}: ${idx === 0 && evParamType ? evParamType : 'unknown'}`)
+          : `(${m.params
+              .map((_, idx) => handlerParamSignature(m.params, idx, evParamType))
               .join(', ')}) => void`);
       symbols.push({
         name: m.name,
@@ -833,11 +971,14 @@ export async function linkComponent(opts: {
       });
     }
 
+    const eventNames = new Set<string>();
     for (const trig of effectiveScript.triggerEvents) {
+      if (eventNames.has(trig.eventName)) continue;
+      eventNames.add(trig.eventName);
       events.push({
         name: trig.eventName,
-        payloadType: trig.detailRaw ? 'Record<string, unknown>' : 'unknown',
-        detailType: 'Record<string, unknown>',
+        payloadType: trig.detailRaw ? 'any' : 'unknown',
+        detailType: 'any',
         source: 'triggerEvent',
       });
     }

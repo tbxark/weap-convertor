@@ -9,6 +9,19 @@ export interface TemplateScopeSummary {
   wxsUsed: string[];
 }
 
+const TEMPLATE_JS_GLOBALS = new Set([
+  'Math',
+  'JSON',
+  'Number',
+  'String',
+  'Boolean',
+  'Array',
+  'Object',
+  'undefined',
+  'NaN',
+  'Infinity',
+]);
+
 function collectExprIdentifiers(
   node: t.Node,
   boundLocals: ReadonlySet<string>,
@@ -19,7 +32,7 @@ function collectExprIdentifiers(
   if (t.isIdentifier(node)) {
     if (wxsModules.has(node.name)) {
       wxsUsed.add(node.name);
-    } else if (!boundLocals.has(node.name)) {
+    } else if (!boundLocals.has(node.name) && !TEMPLATE_JS_GLOBALS.has(node.name)) {
       freeVars.add(node.name);
     }
     return;

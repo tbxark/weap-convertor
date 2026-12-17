@@ -26,6 +26,7 @@ import {
   type Diagnostic,
   type GeneratedFile,
   type MigrationTask,
+  type SourceTsConfigFlags,
   type StyleRuleIR,
   type TargetApiCapability,
   type TargetBackend,
@@ -48,7 +49,6 @@ import {
   loadAppScript,
   loadAppStyles,
   openProjectSession,
-  usesAppStyles,
   type LinkedUnit,
   type ProjectSession,
 } from './project-session.js';
@@ -470,10 +470,12 @@ async function planUnit(env: Env, kind: 'page' | 'component' | 'wxml'): Promise<
     );
   }
   const unitKind = kind === 'wxml' ? 'view' : kind;
+  // Load app styles before processing the unit so global CSS/Less/SCSS variables
+  // declared in app.wxss/app.less/app.scss are available during stylesheet compilation.
+  await loadAppStyles(session);
   const linked = await session.processUnit(base, unitKind);
   if (!linked) throw new ConvertInputError(`Cannot link ${kind} "${base}"`, 'MP5002');
   if (deriveAppNeeds(session).script || kind === 'page') await loadAppScript(session);
-  if (session.linkedUnits.some((u) => usesAppStyles(u.ir))) await loadAppStyles(session);
 
   const styleFile = linked.outDir + '/styles.ts';
   const styleSource = linked.ir.styleDeps[0];
@@ -541,11 +543,11 @@ async function planWxss(env: Env): Promise<Plan> {
   if (request.template) {
     const template = normalizeInput(request.template, 'wxml');
     const base = await resolveUnitBase(env, template, 'template');
+    await loadAppStyles(session);
     const linked = await session.processUnit(base, 'view', [], {
       style: { path: vfsPath, content: await ctx.fs.readText(vfsPath) },
     });
     if (!linked) throw new ConvertInputError(`Cannot link template "${base}"`, 'MP5002');
-    if (usesAppStyles(linked.ir)) await loadAppStyles(session);
     const styleFile = linked.outDir + '/styles.ts';
     return {
       unit,
@@ -654,12 +656,13 @@ async function planScript(env: Env, kind: 'script' | 'module'): Promise<Plan> {
         { sources: [vfsPath] },
       ),
     );
-  await loadAppScript(session);
+  if (script.usesGetApp) await loadAppScript(session);
   return {
     unit,
     manifestEntry: vfsPath,
     emit: { scaffold: false, moduleEntries: [vfsPath] },
     roots: (_files, sourceToTarget) => sourceToTarget[vfsPath] ?? [],
+    sources: new Set([vfsPath]),
     tasks,
     ir: () => ({ script }),
   };
@@ -1107,7 +1110,7 @@ function selectFiles(
     if (!existing) result.push(dep);
   }
   for (const dep of result) dep.targets.sort();
-  return { selected, dependencies: result };
+  return { selected, dependencies: result, reverse };
 }
 
 function convertStatus(
@@ -1255,7 +1258,7 @@ export async function convertUnit(
     {},
     ...[...apiCaps.values()].map((cap) => cap.dependencies),
   );
-  const { selected, dependencies } = selectFiles(
+  const { selected, dependencies, reverse } = selectFiles(
     plan,
     env,
     backend,
@@ -1271,22 +1274,30 @@ export async function convertUnit(
   ctx.checkAborted();
   const all = ctx.getDiagnostics();
   const relevantSources = plan.sources;
+  const ownedSources = new Set<string>(relevantSources ?? []);
+  if (deps === 'include') {
+    for (const path of selected) {
+      const src = reverse.get(path);
+      if (src) ownedSources.add(src);
+    }
+  }
   // A reference from this unit to a missing or cyclic file is this unit's problem.
   const ownReference = new Set(['project.discovery', 'project.usingComponents', 'project.naming']);
   const generated = new Set(codeFiles.map((f) => f.path));
-  const diagnostics =
-    deps === 'include' || !relevantSources
-      ? all
-      : all.filter((d) => {
-          if (!d.span || ownReference.has(d.feature ?? '')) return true;
-          const file = d.span.file;
-          if (relevantSources.has(file) || selected.has(file)) return true;
-          // Generated files of a dependency are validated when that unit is converted.
-          if (generated.has(file)) return false;
-          return !session.linkedUnits.some(
-            (u) => u !== plan.rootUnit && unitSources(session, u).has(file),
-          );
-        });
+  const diagnostics = !relevantSources
+    ? all
+    : all.filter((d) => {
+        if (!d.span || ownReference.has(d.feature ?? '')) return true;
+        const file = d.span.file;
+        if (ownedSources.has(file) || selected.has(file)) return true;
+        if (session.appStyleFiles.includes(file)) return false;
+        // Generated files and unowned source files of dependencies belong to those units.
+        if (generated.has(file)) return false;
+        if (sourceToTarget[file]?.length) return false;
+        return !session.linkedUnits.some(
+          (u) => u !== plan.rootUnit && unitSources(session, u).has(file),
+        );
+      });
   const status = convertStatus(options, diagnostics, Boolean(backend));
 
   const fileArtifact = (f: GeneratedFile): ConvertArtifact => ({
@@ -1374,6 +1385,13 @@ export async function convertUnit(
     config,
   };
   report.tasks = tasks;
+  if (plan.tasks?.length) {
+    for (const rf of reportFiles) {
+      if (rf.path === 'migration/report.json') {
+        rf.content = JSON.stringify(report, null, 2) + '\n';
+      }
+    }
+  }
   return {
     status,
     unit: plan.unit,
@@ -1381,7 +1399,7 @@ export async function convertUnit(
     deps,
     files: [...outputFiles, ...reportFiles].sort((a, b) => a.path.localeCompare(b.path)),
     artifacts,
-    dependencies: status === 'failed' ? [] : dependencies,
+    dependencies,
     inputs,
     configHash: manifest.configHash,
     diagnostics,
@@ -1553,6 +1571,7 @@ async function convertProject(
 export async function createHostShell(
   projectName: string,
   partialOptions: Partial<CompileOptions> = {},
+  sourceTsConfig?: SourceTsConfigFlags,
 ): Promise<GeneratedFile[]> {
   const options = normalizeCompileOptions(
     { ...partialOptions, fs: new MemoryVirtualFileSystem({}), emitIR: false },
@@ -1565,5 +1584,8 @@ export async function createHostShell(
       `Target "${options.target}" cannot create a host app`,
       DiagnosticCodes.UNIMPLEMENTED_CAPABILITY,
     );
-  return backend.createHostShell({ projectName });
+  return backend.createHostShell({
+    projectName,
+    ...(sourceTsConfig ? { sourceTsConfig } : {}),
+  });
 }

@@ -99,7 +99,8 @@ export class NodeVirtualFileSystem implements VirtualFileSystem {
       dot: false,
       followSymbolicLinks: false,
     });
-    return files.map((f) => normalizePosixPath(dir ? `${dir}/${f}` : f)).sort();
+    const cleanDir = dir ? normalizePosixPath(dir).replace(/^\/+/, '') : '';
+    return files.map((f) => normalizePosixPath(cleanDir ? `${cleanDir}/${f}` : f)).sort();
   }
 
   async realpath(rawPath: string): Promise<string> {

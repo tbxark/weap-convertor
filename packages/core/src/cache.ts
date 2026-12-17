@@ -21,10 +21,11 @@ export async function cachedStage<T>(
   const key = sha256(
     stableStringify([
       COMPILER_VERSION,
-      'v1.2',
+      'v1.3',
       stage,
       config,
       ctx.aliases,
+      ctx.miniprogramRoot ?? null,
       plugins?.map((p) => [p.name, p.cacheKey]),
       input,
     ]),

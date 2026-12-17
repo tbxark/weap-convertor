@@ -21,6 +21,7 @@ export interface CompilationContext {
   readonly preprocessors: Map<string, PreprocessorRule>;
   readonly stylePropertyRules: Map<string, StylePropertyRule>;
   readonly aliases: Readonly<Record<string, string>> | undefined;
+  readonly miniprogramRoot: string | undefined;
   addDiagnostic(diag: Diagnostic): void;
   getDiagnostics(): Diagnostic[];
   checkAborted(): void;
@@ -51,6 +52,9 @@ export function createCompilationContext(
     stylePropertyRules: new Map(),
     get aliases() {
       return activeAliases;
+    },
+    get miniprogramRoot() {
+      return activeMiniprogramRoot;
     },
     addDiagnostic(diag: Diagnostic) {
       diagnostics.push(createDiagnostic(diag));

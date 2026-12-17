@@ -3,6 +3,7 @@ import {
   type AppConfigIR,
   type ComponentIR,
   type GeneratedFile,
+  type SourceTsConfigFlags,
 } from '@weapp-convertor/core';
 import { expoTemplate, expoModules } from '@weapp-convertor/runtime';
 import { formatJson, formatTypeScript } from './format.js';
@@ -17,6 +18,8 @@ export interface ProjectScaffoldInput {
     ios?: Record<string, string>;
     android?: string[];
   };
+  hasUiHost?: boolean;
+  sourceTsConfig?: SourceTsConfigFlags;
 }
 
 function slugOf(name: string, fallback: string) {
@@ -35,7 +38,8 @@ const NAVIGATION_DEPENDENCIES = {
   '@react-navigation/native-stack': '^7.21.0',
 };
 
-const SHELL_APP = `import { NavigationContainer } from '@react-navigation/native';
+function renderShellApp(looseNavigatorId: string): string {
+  return `import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { navigationRef } from './src/navigation/ref';
 import { screens } from './src/navigation/screens';
@@ -45,7 +49,7 @@ const Stack = createNativeStackNavigator();
 export default function App() {
   return (
     <NavigationContainer ref={navigationRef}>
-      <Stack.Navigator>
+      <Stack.Navigator${looseNavigatorId}>
         {screens.map((screen) => (
           <Stack.Screen
             key={screen.name}
@@ -59,6 +63,7 @@ export default function App() {
   );
 }
 `;
+}
 
 const SHELL_REF = `import { createNavigationContainerRef } from '@react-navigation/native';
 
@@ -91,11 +96,36 @@ export const screens: ScreenEntry[] = [
 ];
 `;
 
+function compilerOptionsWithSourceFlags(
+  base: Record<string, unknown>,
+  sourceTsConfig: SourceTsConfigFlags | undefined,
+  includeNoUncheckedByDefault: boolean,
+): Record<string, unknown> {
+  return {
+    ...base,
+    ...(sourceTsConfig?.strict === false || sourceTsConfig?.strictNullChecks === false
+      ? { strictNullChecks: false }
+      : {}),
+    ...(sourceTsConfig?.strict === false || sourceTsConfig?.noImplicitAny === false
+      ? { noImplicitAny: false }
+      : {}),
+    ...(sourceTsConfig?.noUncheckedIndexedAccess === true ||
+    (includeNoUncheckedByDefault &&
+      sourceTsConfig?.strict !== false &&
+      sourceTsConfig?.strictNullChecks !== false)
+      ? { noUncheckedIndexedAccess: true }
+      : {}),
+  };
+}
+
 /**
  * An empty Expo app that converted units are integrated into one at a time. It already has the
  * React Navigation container that converted pages rely on, and a screen registry to extend.
  */
-export async function generateHostShell(input: { projectName: string }): Promise<GeneratedFile[]> {
+export async function generateHostShell(input: {
+  projectName: string;
+  sourceTsConfig?: SourceTsConfigFlags;
+}): Promise<GeneratedFile[]> {
   const slug = slugOf(input.projectName, 'app');
   const { manifest, tsconfig, app, entry, gitignore, license } = expoTemplate;
   return [
@@ -122,8 +152,31 @@ export async function generateHostShell(input: { projectName: string }): Promise
       kind: 'config',
       content: formatJson({ expo: { ...app, name: input.projectName, slug } }),
     },
-    { path: 'tsconfig.json', kind: 'config', content: formatJson(tsconfig) },
-    { path: 'App.tsx', kind: 'code', content: await formatTypeScript(SHELL_APP, 'App.tsx') },
+    {
+      path: 'tsconfig.json',
+      kind: 'config',
+      content: formatJson({
+        ...tsconfig,
+        compilerOptions: compilerOptionsWithSourceFlags(
+          tsconfig.compilerOptions,
+          input.sourceTsConfig,
+          false,
+        ),
+      }),
+    },
+    {
+      path: 'App.tsx',
+      kind: 'code',
+      content: await formatTypeScript(
+        renderShellApp(
+          input.sourceTsConfig?.strict === false ||
+            input.sourceTsConfig?.strictNullChecks === false
+            ? ' id={undefined}'
+            : '',
+        ),
+        'App.tsx',
+      ),
+    },
     {
       path: 'src/navigation/ref.ts',
       kind: 'code',
@@ -140,7 +193,15 @@ export async function generateHostShell(input: { projectName: string }): Promise
 export async function generateProjectScaffold(
   input: ProjectScaffoldInput,
 ): Promise<GeneratedFile[]> {
-  const { projectName, appConfig, components = [], extraDependencies, extraPermissions } = input;
+  const {
+    projectName,
+    appConfig,
+    components = [],
+    extraDependencies,
+    extraPermissions,
+    hasUiHost = false,
+    sourceTsConfig,
+  } = input;
   const files: GeneratedFile[] = [];
   const slug = slugOf(projectName, 'weapp-app');
 
@@ -184,7 +245,11 @@ export async function generateProjectScaffold(
       kind: 'config',
       content: formatJson({
         ...tsconfig,
-        compilerOptions: { ...tsconfig.compilerOptions, noUncheckedIndexedAccess: true },
+        compilerOptions: compilerOptionsWithSourceFlags(
+          tsconfig.compilerOptions,
+          sourceTsConfig,
+          true,
+        ),
         include: [manifest.main, 'App.tsx', 'src'],
       }),
     },
@@ -233,13 +298,18 @@ export async function generateProjectScaffold(
     '',
   ];
 
+  const looseNavigatorId =
+    sourceTsConfig?.strict === false || sourceTsConfig?.strictNullChecks === false
+      ? ' id={undefined}'
+      : '';
+
   if (tabRoutes.length > 0) {
     navLines.push('function MainTabs() {');
     navLines.push('  return (');
     navLines.push(
       entryRoute?.isTab
-        ? '    <Tab.Navigator initialRouteName=' + JSON.stringify(entryRoute.routeId) + '>'
-        : '    <Tab.Navigator>',
+        ? `    <Tab.Navigator${looseNavigatorId} initialRouteName=` + JSON.stringify(entryRoute.routeId) + '>'
+        : `    <Tab.Navigator${looseNavigatorId}>`,
     );
     for (const r of tabRoutes) {
       const compName = toPascalCase(r.pagePath);
@@ -260,7 +330,7 @@ export async function generateProjectScaffold(
   navLines.push('    registerNavigatorBridge({');
   navLines.push('      isReady: () => navigationRef.isReady(),');
   navLines.push(
-    "      pages() { return navigationRef.isReady() ? (navigationRef.getRootState()?.routes??[]).map(r => ({ route: r.name==='__tabs__' ? r.state?.routes[r.state.index??0]?.name??r.name:r.name, options: r.params })) : []; },",
+    "      pages() { return navigationRef.isReady() ? (navigationRef.getRootState()?.routes??[]).map(r => { if (r.name==='__tabs__') { const active = r.state?.routes[r.state.index??0]; return { route: active?.name??r.name, options: active?.params ?? {} }; } return { route: r.name, options: r.params ?? {} }; }) : []; },",
   );
   navLines.push('      navigate(routeId, params) {');
   navLines.push(
@@ -272,13 +342,14 @@ export async function generateProjectScaffold(
     '        if (navigationRef.isReady()) { if (tabIds.has(routeId)) navigationRef.resetRoot({ index: 0, routes: [destination(routeId, params)] }); else navigationRef.dispatch(StackActions.replace(routeId, params)); }',
   );
   navLines.push('      },');
-  navLines.push('      goBack(delta) {');
-  navLines.push('        if (navigationRef.isReady()) {');
-  navLines.push(
-    '          for (let i = 0; i < delta && navigationRef.canGoBack(); i++) navigationRef.goBack();',
-  );
-  navLines.push('        }');
-  navLines.push('      },');
+      navLines.push('      goBack(delta) {');
+      navLines.push('        if (navigationRef.isReady() && navigationRef.canGoBack()) {');
+      navLines.push('          const count = Math.max(1, Math.floor(delta || 1));');
+      navLines.push(
+        '          if (count <= 1) navigationRef.goBack(); else navigationRef.dispatch(StackActions.pop(count));',
+      );
+      navLines.push('        }');
+      navLines.push('      },');
   navLines.push('      switchTab(routeId) {');
   navLines.push(
     "        if (navigationRef.isReady()) navigationRef.dispatch(CommonActions.navigate({name:'__tabs__',params:{screen:routeId},pop:true}));",
@@ -296,8 +367,8 @@ export async function generateProjectScaffold(
   navLines.push('    <NavigationContainer ref={navigationRef} onReady={flushNavigatorBridge}>');
   navLines.push(
     initialRouteName
-      ? `      <Stack.Navigator initialRouteName=${JSON.stringify(initialRouteName)}>`
-      : '      <Stack.Navigator>',
+      ? `      <Stack.Navigator${looseNavigatorId} initialRouteName=${JSON.stringify(initialRouteName)}>`
+      : `      <Stack.Navigator${looseNavigatorId}>`,
   );
   if (tabRoutes.length > 0) {
     navLines.push(
@@ -334,7 +405,7 @@ export async function generateProjectScaffold(
     content: await formatTypeScript(navLines.join('\n'), 'AppNavigator.tsx'),
   });
 
-  files.push(await generateAppProvider());
+  files.push(await generateAppProvider(hasUiHost));
   const gestures = Boolean(extraDependencies['react-native-gesture-handler']);
   const appTsx = [
     ...(gestures ? ["import { GestureHandlerRootView } from 'react-native-gesture-handler';"] : []),
@@ -375,7 +446,9 @@ export async function generateProjectScaffold(
 }
 
 /** App lifecycle bridge that exposes appStore to getApp() and runs onLaunch, onShow and onHide. */
-export async function generateAppProvider(): Promise<GeneratedFile> {
+export async function generateAppProvider(hasUiHost = false): Promise<GeneratedFile> {
+  const uiImport = hasUiHost ? "import {WxUiHost} from '../runtime/components/ui-host';\n" : '';
+  const uiBody = hasUiHost ? '<>{children}<WxUiHost /></>' : 'children';
   return {
     path: 'src/generated/app/AppProvider.tsx',
     kind: 'code',
@@ -384,7 +457,7 @@ export async function generateAppProvider(): Promise<GeneratedFile> {
 import {AppState} from 'react-native';
 import {AppContext} from '../runtime/adapters/app';
 import {appStore} from './appStore';
-interface AppEvents {onLaunch?(options:object):void;onShow?(options:object):void;onHide?():void}
+${uiImport}interface AppEvents {onLaunch?(options:object):void;onShow?(options:object):void;onHide?():void}
 const events=appStore as typeof appStore & AppEvents;
 let launched=false;
 export function AppProvider({children}:{children:ReactNode}){
@@ -401,7 +474,7 @@ export function AppProvider({children}:{children:ReactNode}){
    setReady(true);
    return ()=>subscription.remove();
  },[]);
- return <AppContext.Provider value={appStore}>{ready?children:null}</AppContext.Provider>;
+ return <AppContext.Provider value={appStore}>{ready?${uiBody}:null}</AppContext.Provider>;
 }`,
       'AppProvider.tsx',
     ),

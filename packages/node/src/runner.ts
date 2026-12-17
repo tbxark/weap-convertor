@@ -147,7 +147,12 @@ export function watchDirectory(
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       // An in-progress commit must finish before a new compile can write.
-      running = running.then(runOnce);
+      running = running
+        .catch(() => undefined)
+        .then(runOnce)
+        .catch((err) => {
+          hooks.onError?.(err);
+        });
     }, 120);
   };
 

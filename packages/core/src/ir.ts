@@ -1,4 +1,10 @@
-import type { Expression, File, FunctionParameter, Statement } from '@babel/types';
+import type {
+  Expression,
+  File,
+  FunctionParameter,
+  Statement,
+  TSTypeAnnotation,
+} from '@babel/types';
 
 export const IR_VERSION = 2 as const;
 
@@ -93,6 +99,7 @@ export interface MethodIR extends Origin {
   body: Statement[];
   params: FunctionParameter[];
   paramNames: string[];
+  returnType?: TSTypeAnnotation | null;
   async: boolean;
   references: string[];
   readsData: boolean;
@@ -174,7 +181,17 @@ export interface ScriptIR {
 }
 
 export type StyleValueIR =
-  | { kind: 'length'; px: number; rpx: number; vw: number; vh: number }
+  | {
+      kind: 'length';
+      px: number;
+      rpx: number;
+      vw: number;
+      vh: number;
+      safeTop?: number;
+      safeBottom?: number;
+      safeLeft?: number;
+      safeRight?: number;
+    }
   | {
       kind: 'motion';
       duration: string;
@@ -204,6 +221,7 @@ export interface StyleSelectorPart {
   tags: string[];
   combinators: ('descendant' | 'child' | 'adjacent' | 'sibling')[];
   supported: boolean;
+  ignored?: boolean;
   unsupportedReason?: string;
 }
 
@@ -359,6 +377,13 @@ export interface ComponentIR {
   contract: ComponentContract;
 }
 
+export interface SourceTsConfigFlags {
+  strict?: boolean;
+  strictNullChecks?: boolean;
+  noImplicitAny?: boolean;
+  noUncheckedIndexedAccess?: boolean;
+}
+
 export interface ProjectIR {
   irVersion: typeof IR_VERSION;
   root: string;
@@ -369,4 +394,5 @@ export interface ProjectIR {
   behaviors: Map<string, ScriptIR>;
   wxsModules: WxsModuleIR[];
   dependencies: Dependency[];
+  sourceTsConfig?: SourceTsConfigFlags;
 }

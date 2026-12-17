@@ -24,6 +24,22 @@ function relative(from: string, to: string) {
 const storePath = 'src/generated/app/appStore.ts';
 const modulePath = (file: string) => 'src/generated/modules/' + file.replace(/\.[jt]s$/, '.ts');
 
+function unwrapNode(node: t.Node): t.Node {
+  let current = node;
+  while (
+    t.isTSAsExpression(current) ||
+    t.isTSTypeAssertion(current) ||
+    t.isTSNonNullExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function isWxIdentifier(node: t.Node | undefined): node is t.Identifier {
+  return Boolean(node && t.isIdentifier(node, { name: 'wx' }));
+}
+
 export async function emitModules(
   { project, ctx, apiRules, units, moduleEntries = [] }: TargetEmitProjectContext,
   files: GeneratedFile[],
@@ -153,9 +169,19 @@ export async function emitModules(
     return spec;
   }
   async function transform(ast: t.File, file: string, target: string, hook?: string) {
-    const generated = hook
-      ? parse(hook, { sourceType: 'module', plugins: ['typescript'] }).program.body
-      : [];
+    let generated: t.Statement[] = [];
+    if (hook) {
+      try {
+        generated = parse(hook, { sourceType: 'module', plugins: ['typescript'] }).program.body;
+      } catch (err) {
+        issue(
+          file,
+          `Generated hook failed to parse: ${err instanceof Error ? err.message : String(err)}`,
+          true,
+          'script.hook',
+        );
+      }
+    }
     const generatedNodes = new Set<t.Node>(generated);
     ast.program.body.push(...generated);
     const refs = new Map<string, string | undefined>(),
@@ -179,7 +205,15 @@ export async function emitModules(
     };
     traverse(ast, {
       MemberExpression(p) {
-        if (t.matchesPattern(p.node, 'wx.env.USER_DATA_PATH') && !p.scope.getBinding('wx')) {
+        const wxUserDataPath =
+          t.matchesPattern(p.node, 'wx.env.USER_DATA_PATH') ||
+          (t.isMemberExpression(p.node.object) &&
+            !p.node.computed &&
+            t.isIdentifier(p.node.property, { name: 'USER_DATA_PATH' }) &&
+            !p.node.object.computed &&
+            t.isIdentifier(p.node.object.property, { name: 'env' }) &&
+            isWxIdentifier(unwrapNode(p.node.object.object)));
+        if (wxUserDataPath && !p.scope.getBinding('wx')) {
           const rule = apiRules.get('wx.env.USER_DATA_PATH');
           if (rule?.support === 'adapter') {
             templates.add('adapters/transfer');
@@ -191,6 +225,93 @@ export async function emitModules(
             issue(file, 'Filesystem disabled');
             p.replaceWith(unsupported('filesystem'));
           }
+          return;
+        }
+        if (
+          isWxIdentifier(unwrapNode(p.node.object)) &&
+          !p.scope.getBinding('wx') &&
+          !p.node.computed &&
+          t.isIdentifier(p.node.property, { name: 'env' })
+        ) {
+          const rule = apiRules.get('wx.env.USER_DATA_PATH');
+          if (rule?.support === 'adapter') {
+            templates.add('adapters/transfer');
+            caps.set(rule.name, { ...rule, count: (caps.get(rule.name)?.count ?? 0) + 1 });
+            p.replaceWith(
+              use(relative(target, 'src/generated/runtime/adapters/transfer'), 'USER_DATA_PATH'),
+            );
+          } else {
+            p.replaceWith(t.objectExpression([]));
+          }
+          return;
+        }
+        if (
+          !p.node.computed &&
+          t.isIdentifier(p.node.property) &&
+          isWxIdentifier(unwrapNode(p.node.object)) &&
+          !p.scope.getBinding('wx') &&
+          !(p.parentPath.isAssignmentExpression() && p.parentPath.node.left === p.node)
+        ) {
+          const name = 'wx.' + p.node.property.name;
+          const rule = apiRules.get(name) ?? BUILTIN_API_RULES[name];
+          if (
+            rule &&
+            (rule.support === 'adapter' || rule.support === 'manual') &&
+            rule.helperCall
+          ) {
+            if (rule.adapterTemplate) templates.add(rule.adapterTemplate as RuntimeTemplateId);
+            const importFrom =
+              rule.importFrom ??
+              (rule.adapterTemplate
+                ? relative(target, 'src/generated/runtime/' + rule.adapterTemplate)
+                : `../../custom/adapters/manual${toPascalCase(name.slice(3))}`);
+            const helper = rule.helperCall;
+            if (rule.support === 'manual') {
+              issue(file, 'Migrate ' + name, true, 'api.' + name, p.node);
+            }
+            caps.set(name, { ...rule, count: (caps.get(name)?.count ?? 0) + 1 });
+            p.replaceWith(use(importFrom, helper));
+            return;
+          }
+        }
+      },
+      UnaryExpression(p) {
+        if (p.node.operator !== 'typeof') return;
+        const arg = unwrapNode(p.node.argument);
+        const stringAsString = (value: string) =>
+          t.tsAsExpression(t.stringLiteral(value), t.tsStringKeyword());
+        if (t.isIdentifier(arg, { name: 'wx' }) && !p.scope.getBinding('wx')) {
+          p.replaceWith(stringAsString('object'));
+          return;
+        }
+        if (
+          t.isIdentifier(arg, { name: 'getCurrentPages' }) &&
+          !p.scope.getBinding('getCurrentPages')
+        ) {
+          p.replaceWith(stringAsString('function'));
+          return;
+        }
+        if (t.isMemberExpression(arg) && !p.scope.getBinding('wx')) {
+          const obj = unwrapNode(arg.object);
+          if (
+            t.isIdentifier(obj, { name: 'wx' }) &&
+            !arg.computed &&
+            t.isIdentifier(arg.property)
+          ) {
+            const name = 'wx.' + arg.property.name;
+            if (name === 'wx.env') p.replaceWith(stringAsString('object'));
+            else p.replaceWith(stringAsString('function'));
+          }
+        }
+      },
+      TSTypeReference(p) {
+        const typeName = p.node.typeName;
+        let rootName: string | undefined;
+        if (t.isIdentifier(typeName)) rootName = typeName.name;
+        else if (t.isTSQualifiedName(typeName) && t.isIdentifier(typeName.left))
+          rootName = typeName.left.name;
+        if (rootName === 'WechatMiniprogram') {
+          p.replaceWith(t.tsAnyKeyword());
         }
       },
       ImportDeclaration(p) {
@@ -220,8 +341,19 @@ export async function emitModules(
               : use(relative(target, storePath), 'appStore'),
           );
         } else if (
+          t.isIdentifier(callee, { name: 'getCurrentPages' }) &&
+          !p.scope.getBinding('getCurrentPages')
+        ) {
+          templates.add('adapters/navigation');
+          p.replaceWith(
+            t.callExpression(
+              use(relative(target, 'src/generated/runtime/adapters/navigation'), 'currentPages'),
+              [],
+            ),
+          );
+        } else if (
           t.isMemberExpression(callee) &&
-          t.isIdentifier(callee.object, { name: 'wx' }) &&
+          isWxIdentifier(unwrapNode(callee.object)) &&
           !p.scope.getBinding('wx')
         ) {
           const name =
@@ -265,14 +397,24 @@ export async function emitModules(
       },
       Function(p) {
         if (p.findParent((parent) => generatedNodes.has(parent.node))) return;
-        for (const param of p.node.params)
-          if (t.isIdentifier(param) && !param.typeAnnotation)
+        const isCallCallback =
+          p.parentPath?.isCallExpression() && p.parentPath.node.arguments.includes(p.node as t.Expression);
+        if (isCallCallback) return;
+        for (const param of p.node.params) {
+          if (t.isIdentifier(param) && !param.typeAnnotation) {
             annotateParameter(
               param,
               p.scope.getBinding(param.name)?.referencePaths ?? [],
               file,
               ctx,
             );
+          } else if (
+            (t.isObjectPattern(param) || t.isArrayPattern(param)) &&
+            !param.typeAnnotation
+          ) {
+            param.typeAnnotation = t.tsTypeAnnotation(t.tsAnyKeyword());
+          }
+        }
       },
     });
     for (const spec of refs.keys()) refs.set(spec, await resolve(file, target, spec));
